@@ -128,9 +128,8 @@ jobs:
           body: |
             ## Streammore TV v${{ env.TAG_VERSION }} — Release Notes
 
-            - Playback menus (subtitles, sources, settings) now take focus when opened and hand it back to their button when closed.
-            - The episodes menu opens on the episode you are watching instead of episode 1.
-            - Opening one menu while another is open no longer lets the closing menu steal focus.
+            - Titles that are not cached yet on Ownstream now show the "Preparing your stream" clip while they load, instead of a black screen.
+            - Ownstream streams get a longer start window, so a slow title is no longer skipped for another source.
 
             SHA-256: `${{ env.SHA256 }}`
 

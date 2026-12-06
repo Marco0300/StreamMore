@@ -3730,6 +3730,14 @@ internal fun PlayerScreen(
     // Whether this source ever reached playing. Once true it stays true, so a pause
     // later on is not mistaken for a source that never started.
     var playbackStarted by remember(source) { mutableStateOf(false) }
+    // True once an Ownstream source has been waiting long enough that it is not a cached title.
+    var preparingWaitPassed by remember(source) { mutableStateOf(false) }
+    LaunchedEffect(source) {
+        if (isOwnstreamUrl(source)) {
+            delay(PREPARING_VIDEO_DELAY_MS)
+            preparingWaitPassed = true
+        }
+    }
     var introDbTimings by remember(tmdbId, season, episode) { mutableStateOf(IntroDbTimings()) }
     var skipTarget by remember(source) { mutableStateOf<SkipTarget?>(null) }
     var dismissedSkipTarget by remember(source) { mutableStateOf<SkipTarget?>(null) }
@@ -3773,7 +3781,13 @@ internal fun PlayerScreen(
         // Subtitle files come from the authenticated /api/subtitles/file route, so
         // ExoPlayer's own requests have to carry the session cookie.
         // Only the Streammore host gets it: stream URLs can point at third-party hosts.
-        val httpFactory = DefaultHttpDataSource.Factory()
+        val httpFactory = DefaultHttpDataSource.Factory().apply {
+            // An uncached Ownstream title keeps the first request open while it is fetched.
+            if (isOwnstreamUrl(source)) {
+                setConnectTimeoutMs(OWNSTREAM_CONNECT_TIMEOUT_MS)
+                setReadTimeoutMs(OWNSTREAM_READ_TIMEOUT_MS)
+            }
+        }
         val dataSourceFactory: androidx.media3.datasource.DataSource.Factory =
             if (cookie.isNullOrBlank()) httpFactory else androidx.media3.datasource.ResolvingDataSource.Factory(httpFactory) { dataSpec ->
                 if (shouldSendSessionCookie(dataSpec.uri.toString(), BuildConfig.STREAMMORE_BASE_URL)) {
@@ -3881,10 +3895,11 @@ internal fun PlayerScreen(
     LaunchedEffect(source, sources.size) {
         val next = nextSourceAfter(sources, source) ?: return@LaunchedEffect
         val startedAt = System.currentTimeMillis()
-        delay(PLAYBACK_START_TIMEOUT_MS)
+        val startWindow = playbackStartTimeoutMs(source)
+        delay(startWindow)
         val elapsed = System.currentTimeMillis() - startedAt
         val paused = runCatching { !player.playWhenReady }.getOrDefault(false)
-        if (shouldTryNextSource(elapsed, playbackStarted, paused, next != null)) {
+        if (shouldTryNextSource(elapsed, playbackStarted, paused, next != null, startWindow)) {
             Log.w(
                 "StreammorePlayer",
                 "no playback after ${elapsed}ms on ${Uri.parse(source).host} — trying ${next.name}",
@@ -4292,6 +4307,19 @@ internal fun PlayerScreen(
             },
             modifier = Modifier.fillMaxSize(),
         )
+        androidx.compose.animation.AnimatedVisibility(
+            visible = shouldShowPreparingVideo(
+                source,
+                hasStartedPlayback = playbackStarted,
+                failed = playerError != null,
+                waitedMs = if (preparingWaitPassed) PREPARING_VIDEO_DELAY_MS else 0L,
+            ),
+            modifier = Modifier.fillMaxSize(),
+            enter = androidx.compose.animation.EnterTransition.None,
+            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(300)),
+        ) {
+            PreparingStreamOverlay(Modifier.fillMaxSize())
+        }
         if (chromeVisible) {
             // The clock is part of the playback UI and hides with the controls.
             val clockMs = rememberWallClockMs()
@@ -4670,6 +4698,32 @@ internal fun PlayerScreen(
             )
         }
         playerError?.let { ErrorBanner(it, Modifier.align(Alignment.BottomCenter)) }
+    }
+}
+
+/**
+ * The looping "Preparing your stream" clip shown while Ownstream fetches a title that
+ * is not cached yet. People who turned animations off get the same words as text.
+ */
+@Composable
+internal fun PreparingStreamOverlay(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val reduceMotion = remember {
+        android.provider.Settings.Global.getFloat(
+            context.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+    }
+    Box(modifier.background(Color.Black).testTag("preparing-stream"), contentAlignment = Alignment.Center) {
+        if (reduceMotion) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Preparing your stream", color = TextPrimary, fontSize = Fs.Title, fontWeight = FontWeight.SemiBold)
+                Text("The first play of a new title can take up to a minute.", color = Muted, fontSize = Fs.Body)
+            }
+        } else {
+            HeroTrailer("android.resource://${context.packageName}/${R.raw.preparing_stream}", Modifier.fillMaxSize())
+        }
     }
 }
 

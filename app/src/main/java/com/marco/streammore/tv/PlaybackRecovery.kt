@@ -141,3 +141,38 @@ internal fun nextSourceAfter(sources: List<StreamSource>, currentUrl: String): S
     if (index < 0) return null
     return sources.getOrNull(index + 1)
 }
+
+// ── Ownstream titles that are not cached yet ─────────────────────────────────
+//
+// Streammore holds the first master.m3u8 request open while Ownstream fetches the
+// title: up to 75 seconds, then a 503 the player retries. There is no "preparing"
+// flag in /api/streams, so the URL is the only signal. The web player uses the same
+// test and shows its "Preparing your stream" clip until the first frame.
+
+private const val OWNSTREAM_PROXY_MARKER = "/api/proxy/ownstream/"
+
+/** How long an Ownstream source gets to start: the proxy's own wait plus a margin. */
+internal const val OWNSTREAM_START_TIMEOUT_MS = 100_000L
+internal const val OWNSTREAM_CONNECT_TIMEOUT_MS = 20_000
+/** Longer than the proxy's 75 second hold, or ExoPlayer gives up on a healthy request. */
+internal const val OWNSTREAM_READ_TIMEOUT_MS = 90_000
+
+/** A cached title answers in a second or two; the clip only appears past this. */
+internal const val PREPARING_VIDEO_DELAY_MS = 1_500L
+
+internal fun isOwnstreamUrl(url: String): Boolean = url.contains(OWNSTREAM_PROXY_MARKER)
+
+internal fun playbackStartTimeoutMs(url: String): Long =
+    if (isOwnstreamUrl(url)) OWNSTREAM_START_TIMEOUT_MS else PLAYBACK_START_TIMEOUT_MS
+
+/**
+ * The "Preparing your stream" clip covers the black frame while an Ownstream title is
+ * fetched, from [PREPARING_VIDEO_DELAY_MS] in until the first frame plays. A source
+ * that failed shows its error instead, and other backends never show it.
+ */
+internal fun shouldShowPreparingVideo(
+    url: String,
+    hasStartedPlayback: Boolean,
+    failed: Boolean,
+    waitedMs: Long,
+): Boolean = isOwnstreamUrl(url) && !hasStartedPlayback && !failed && waitedMs >= PREPARING_VIDEO_DELAY_MS
