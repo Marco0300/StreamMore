@@ -151,6 +151,18 @@ data class TitleDetail(
     val cast: List<Person> = emptyList(),
 )
 
+/** True when an ISO date (yyyy-MM-dd) is still in the future. Unknown or malformed dates are not flagged. */
+internal fun isNotYetReleased(date: String?, today: java.time.LocalDate = java.time.LocalDate.now()): Boolean {
+    val parsed = runCatching { java.time.LocalDate.parse(date?.trim().orEmpty().take(10)) }.getOrNull() ?: return false
+    return parsed.isAfter(today)
+}
+
+/** Cards only carry a year, so only a year after this one is certain to be unreleased. */
+internal fun isNotYetReleasedYear(year: String?, today: java.time.LocalDate = java.time.LocalDate.now()): Boolean {
+    val value = year?.trim()?.take(4)?.toIntOrNull() ?: return false
+    return value > today.year
+}
+
 internal fun formatReleaseDate(value: String?): String? {
     val parts = value?.trim()?.split('-') ?: return null
     if (parts.size != 3) return value?.takeIf { it.isNotBlank() }
@@ -300,13 +312,13 @@ fun JSONObject.toMediaCard(): MediaCard = MediaCard(
     mediaType = optString("mediaType", "movie"),
     tmdbId = optInt("tmdbId"),
     title = optString("title", "Untitled"),
-    poster = optString("poster", null),
-    backdrop = optString("backdrop", null),
-    year = optString("year", null),
+    poster = stringOrNull("poster"),
+    backdrop = stringOrNull("backdrop"),
+    year = stringOrNull("year"),
     rating = if (has("rating") && !isNull("rating")) optDouble("rating") else null,
-    sub = optString("sub", null),
+    sub = stringOrNull("sub"),
     percent = optDouble("percent", 0.0),
-    ribbon = optString("ribbon", null),
+    ribbon = stringOrNull("ribbon"),
     season = if (has("season") && !isNull("season")) optInt("season") else null,
     episode = if (has("episode") && !isNull("episode")) optInt("episode") else null,
 )
@@ -334,24 +346,31 @@ fun JSONObject.toBillboard(): Billboard = Billboard(
     tmdbId = optInt("tmdbId"),
     title = optString("title", "Untitled"),
     overview = optString("overview", ""),
-    backdrop = optString("backdrop", null),
-    poster = optString("poster", null),
-    year = optString("year", null),
+    backdrop = stringOrNull("backdrop"),
+    poster = stringOrNull("poster"),
+    year = stringOrNull("year"),
     rating = if (has("rating") && !isNull("rating")) optDouble("rating") else null,
-    trailerKey = optString("trailerKey", null),
+    trailerKey = stringOrNull("trailerKey"),
 )
 
 fun JSONObject.toPerson(): Person = Person(
     id = optInt("id"),
     name = optString("name", "Unknown"),
     character = optString("character", ""),
-    profile = optString("profile", null),
+    profile = stringOrNull("profile"),
 )
 
 fun JSONObject.toProfile(): Profile = Profile(
     id = optString("id"),
     name = optString("name", "Profile"),
-    avatar = optString("avatar", null),
+    avatar = stringOrNull("avatar"),
     kids = optBoolean("kids", false),
     hasPin = optBoolean("hasPin", false),
 )
+
+/**
+ * org.json's optString(name, null) turns a JSON null into the text "null", which then
+ * shows up on screen. This returns a real null for a missing or null field.
+ */
+fun JSONObject.stringOrNull(name: String): String? =
+    if (has(name) && !isNull(name)) optString(name).takeUnless { it == "null" } else null

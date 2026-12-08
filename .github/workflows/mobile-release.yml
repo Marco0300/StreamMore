@@ -95,6 +95,11 @@ jobs:
           body: |
             Streammore Mobile v${{ env.TAG_VERSION }}
 
+            - Lock-screen and notification controls, and picture-in-picture when you leave the app mid-play.
+            - A next-episode button in the player, and the "Preparing your stream" clip while a new Ownstream title loads.
+            - A red "Not released yet" badge on titles and episodes that are not out yet.
+            - Fixes: Ownstream titles no longer time out, a failing source switches to the next one, "null" no longer shows as text, and the login cookie only goes to Streammore.
+
             SHA-256: `${{ env.SHA256 }}`
           files: ${{ env.ASSET_PATH }}
           fail_on_unmatched_files: true

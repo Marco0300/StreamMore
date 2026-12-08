@@ -106,6 +106,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
@@ -332,6 +334,39 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent { StreammoreMobileApp() }
     }
+
+    // Android 12+ enters picture-in-picture on its own (setAutoEnterEnabled in the
+    // player). Older versions get the Home press here.
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S && MobilePip.shouldEnter()) {
+            runCatching { enterPictureInPictureMode(MobilePip.params()) }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        MobilePip.inPip = isInPictureInPictureMode
+        // Closing the small window stops the activity without resuming it: the viewer
+        // dismissed it, so the sound must stop too.
+        if (!isInPictureInPictureMode && !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            MobilePip.player?.pause()
+        }
+    }
+}
+
+/** What the activity needs to know about the player for picture-in-picture. */
+internal object MobilePip {
+    var inPip by mutableStateOf(false)
+    var player: Player? = null
+
+    fun shouldEnter(): Boolean = player?.let { it.isPlaying || it.playWhenReady } == true
+
+    fun params(autoEnter: Boolean = false): android.app.PictureInPictureParams =
+        android.app.PictureInPictureParams.Builder()
+            .setAspectRatio(android.util.Rational(16, 9))
+            .apply { if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) setAutoEnterEnabled(autoEnter) }
+            .build()
 }
 
 @Composable
@@ -1192,6 +1227,24 @@ private fun Ribbon(label: String) {
     )
 }
 
+internal val UnreleasedRed = Color(0xFFD62839)
+
+/** Red tag laid over artwork for titles and episodes that have not come out yet. */
+@Composable
+internal fun NotReleasedBadge(modifier: Modifier = Modifier) {
+    Text(
+        "NOT RELEASED YET",
+        color = Color.White,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        modifier = modifier
+            .testTag("not-released")
+            .background(UnreleasedRed, RoundedCornerShape(3.dp))
+            .padding(horizontal = 5.dp, vertical = 3.dp),
+    )
+}
+
 @Composable
 private fun WatchProgress(percent: Double) {
     Box(Modifier.fillMaxWidth().height(3.dp).background(Color(0xFF3A3A3A))) {
@@ -1222,6 +1275,7 @@ internal fun MediaCardView(
                     contentScale = ContentScale.Crop,
                 )
                 card.ribbon?.let { Box(Modifier.align(Alignment.TopStart)) { Ribbon(it) } }
+                if (isNotYetReleasedYear(card.year)) NotReleasedBadge(Modifier.align(Alignment.BottomStart).padding(5.dp))
                 if (card.percent > 0.0) Box(Modifier.align(Alignment.BottomCenter)) { WatchProgress(card.percent) }
             }
         }
@@ -2302,6 +2356,10 @@ internal fun DetailScreen(
                         ).joinToString(" · "),
                         color = Muted, fontSize = 14.sp,
                     )
+                    if (isNotYetReleased(detail.releaseDate)) {
+                        Spacer(Modifier.height(6.dp))
+                        NotReleasedBadge()
+                    }
                     if (detail.genres.isNotEmpty()) {
                         Text(
                             "Genre · ${detail.genres.joinToString(" · ")}",
@@ -2385,7 +2443,7 @@ internal fun DetailScreen(
 }
 
 @Composable
-private fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
+internal fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
     TvCard(
         onClick,
         Modifier.fillMaxWidth(),
@@ -2416,6 +2474,9 @@ private fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
                                 .background(if (episode.watched) Purple else Purple.copy(alpha = 0.9f)),
                         )
                     }
+                }
+                if (isNotYetReleased(episode.airDate)) {
+                    NotReleasedBadge(Modifier.align(Alignment.TopStart).padding(4.dp))
                 }
                 if (episode.watched) {
                     Surface(
@@ -2572,6 +2633,45 @@ internal fun ErrorBanner(message: String, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * The looping "Preparing your stream" clip shown while Ownstream fetches a title that
+ * is not cached yet. People who turned animations off get the same words as text.
+ */
+@Composable
+internal fun PreparingStreamOverlay(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val reduceMotion = remember {
+        android.provider.Settings.Global.getFloat(
+            context.contentResolver,
+            android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            1f,
+        ) == 0f
+    }
+    Box(modifier.background(Color.Black).testTag("preparing-stream"), contentAlignment = Alignment.Center) {
+        if (reduceMotion) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Preparing your stream", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                Text("The first play of a new title can take up to a minute.", color = Muted, fontSize = 14.sp)
+            }
+        } else {
+            HeroTrailer("android.resource://${context.packageName}/${R.raw.preparing_stream}", Modifier.fillMaxSize())
+        }
+    }
+}
+
+/** Jumps straight to the next episode without waiting for the end of this one. */
+@Composable
+internal fun NextEpisodeButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    TextButton(onClick = onClick, modifier = modifier.semantics { contentDescription = "Next episode" }) {
+        Icon(
+            painter = painterResource(R.drawable.ic_skip_next),
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(24.dp),
+        )
+    }
+}
+
 @Composable
 internal fun LoadingScreen(error: String?) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2616,6 +2716,15 @@ internal fun PlayerScreen(
     }
 
     var playerError by remember(source) { mutableStateOf<String?>(null) }
+    var playbackStarted by remember(source) { mutableStateOf(false) }
+    // True once an Ownstream source has waited long enough that it is not a cached title.
+    var preparingWaitPassed by remember(source) { mutableStateOf(false) }
+    LaunchedEffect(source) {
+        if (isOwnstreamUrl(source)) {
+            delay(PREPARING_VIDEO_DELAY_MS)
+            preparingWaitPassed = true
+        }
+    }
     var maxFullscreen by remember(source) { mutableStateOf(true) }
     val playerView = LocalView.current
     DisposableEffect(maxFullscreen, playerView) {
@@ -2674,8 +2783,22 @@ internal fun PlayerScreen(
     val player = remember(source, audioSource, trackSelector) {
         // Subtitle files come from the authenticated /api/subtitles/file route, so
         // ExoPlayer's own requests have to carry the session cookie.
-        val headers = if (cookie.isNullOrBlank()) emptyMap() else mapOf("Cookie" to cookie)
-        val dataSourceFactory = DefaultHttpDataSource.Factory().setDefaultRequestProperties(headers)
+        // Only the Streammore host gets it: stream URLs can point at third-party hosts.
+        val httpFactory = DefaultHttpDataSource.Factory().apply {
+            // An uncached Ownstream title keeps the first request open while it is fetched.
+            if (isOwnstreamUrl(source)) {
+                setConnectTimeoutMs(OWNSTREAM_CONNECT_TIMEOUT_MS)
+                setReadTimeoutMs(OWNSTREAM_READ_TIMEOUT_MS)
+            }
+        }
+        val dataSourceFactory: androidx.media3.datasource.DataSource.Factory =
+            if (cookie.isNullOrBlank()) httpFactory else androidx.media3.datasource.ResolvingDataSource.Factory(httpFactory) { dataSpec ->
+                if (shouldSendSessionCookie(dataSpec.uri.toString(), BuildConfig.STREAMMORE_BASE_URL)) {
+                    dataSpec.withAdditionalHeaders(mapOf("Cookie" to cookie))
+                } else {
+                    dataSpec
+                }
+            }
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val loadControl = if (source.contains("/api/livetv/xtream/") && source.contains(".remux.ts")) {
             // Xtream remux sessions replay a rolling ten-second history to every
@@ -2692,16 +2815,27 @@ internal fun PlayerScreen(
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
+                val self = this
                 addListener(object : Player.Listener {
                     override fun onTracksChanged(tracks: Tracks) {
                         availableQualities = availableVideoQualities(tracks)
                     }
                     override fun onPlayerError(error: PlaybackException) {
-                        playerError = "Playback network error: ${error.errorCodeName} (${error.message ?: "unknown error"})"
+                        // A source that fails outright hands over to the next one the
+                        // server ranked, resuming where this one stopped. Only the last
+                        // source reports the error.
+                        val next = nextSourceAfter(sources, source)
+                        if (next != null) {
+                            Log.w("StreammorePlayer", "source failed (${error.errorCodeName}) - trying ${next.name}")
+                            onSelectSource(next, resumePositionForFallback(self.currentPosition, initialPositionMs))
+                            return
+                        }
+                        playerError = "Playback stopped. Check your connection and try again."
                         Log.e("StreammorePlayer", "Playback failed for ${Uri.parse(source).host}:${Uri.parse(source).port}", error)
                     }
                     override fun onIsPlayingChanged(playing: Boolean) {
                         isPlaying = playing
+                        if (playing) playbackStarted = true
                     }
                 })
                 val tracks = subtitles.map { item ->
@@ -2727,6 +2861,48 @@ internal fun PlayerScreen(
                 prepare()
                 playWhenReady = true
             }
+    }
+
+    // A source that never starts is not worth waiting on: after its start window the
+    // next source the server ranked takes over. Ownstream gets longer, because an
+    // uncached title is fetched before the first byte arrives.
+    LaunchedEffect(source, sources.size) {
+        val next = nextSourceAfter(sources, source) ?: return@LaunchedEffect
+        val startedAt = System.currentTimeMillis()
+        val startWindow = playbackStartTimeoutMs(source)
+        delay(startWindow)
+        val elapsed = System.currentTimeMillis() - startedAt
+        val paused = runCatching { !player.playWhenReady }.getOrDefault(false)
+        if (shouldTryNextSource(elapsed, playbackStarted, paused, true, startWindow)) {
+            Log.w("StreammorePlayer", "no playback after ${elapsed}ms - trying ${next.name}")
+            onSelectSource(next, initialPositionMs ?: 0L)
+        }
+    }
+
+    // Lock screen, notification, headphone and Bluetooth controls.
+    PlaybackSessionEffect(player, title, if (season != null && episode != null) "S${season}E${episode}" else null)
+
+    // Picture-in-picture: the activity reads the player from here, and on Android 12+
+    // the system shrinks the video by itself when the viewer goes Home mid-play.
+    DisposableEffect(player) {
+        MobilePip.player = player
+        onDispose { if (MobilePip.player === player) MobilePip.player = null }
+    }
+    LaunchedEffect(player, isPlaying) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            runCatching { activity?.setPictureInPictureParams(MobilePip.params(autoEnter = isPlaying)) }
+        }
+    }
+    val inPip = MobilePip.inPip
+    LaunchedEffect(inPip) {
+        if (inPip) {
+            chromeVisible = false
+            qualityMenuOpen = false
+            subtitleMenuOpen = false
+            sourceMenuOpen = false
+            episodeMenuOpen = false
+            settingsMenuOpen = false
+        }
     }
 
     LaunchedEffect(source) {
@@ -2970,7 +3146,20 @@ internal fun PlayerScreen(
             },
             modifier = Modifier.fillMaxSize(),
         )
-        if (!chromeVisible) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = shouldShowPreparingVideo(
+                source,
+                hasStartedPlayback = playbackStarted,
+                failed = playerError != null,
+                waitedMs = if (preparingWaitPassed) PREPARING_VIDEO_DELAY_MS else 0L,
+            ),
+            modifier = Modifier.fillMaxSize(),
+            enter = androidx.compose.animation.EnterTransition.None,
+            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(300)),
+        ) {
+            PreparingStreamOverlay(Modifier.fillMaxSize())
+        }
+        if (!chromeVisible && !inPip) {
             // PlayerView owns the video surface and otherwise consumes taps before
             // Compose can reveal the controls. A transparent touch target restores
             // the mobile tap-to-show behavior without replacing native playback.
@@ -3087,6 +3276,19 @@ internal fun PlayerScreen(
                     }
                     TextButton(onClick = { player.seekTo((player.currentPosition + 10_000L).coerceAtMost(player.duration.coerceAtLeast(0L))) }, modifier = keepControlsVisible()) {
                         Text("10↷", color = Color.White, fontSize = 15.sp)
+                    }
+                    if (nextEpisode != null) {
+                        NextEpisodeButton(
+                            onClick = {
+                                // One hand-off only: a second tap while the next episode
+                                // loads must not skip two.
+                                if (!nextStarted) {
+                                    nextStarted = true
+                                    onPlayNext(nextEpisode)
+                                }
+                            },
+                            modifier = keepControlsVisible(),
+                        )
                     }
                     Text(
                         "${formatPlayerTime(playbackPosition)} / ${formatPlayerTime(playbackDuration)}",
@@ -3237,7 +3439,7 @@ internal fun PlayerScreen(
             }
         }
 
-        if (nextPromptVisible && nextEpisode != null && !nextPromptDismissed) {
+        if (nextPromptVisible && nextEpisode != null && !nextPromptDismissed && !inPip) {
             Surface(
                 modifier = Modifier.align(Alignment.BottomEnd).padding(end = 34.dp, bottom = 42.dp).widthIn(max = 360.dp),
                 color = Color(0xF21A1425),
