@@ -178,6 +178,18 @@ data class TitleDetail(
         val collection: TitleCollection? = null,
     )
 
+/** True when an ISO date (yyyy-MM-dd) is still in the future. Unknown or malformed dates are not flagged. */
+internal fun isNotYetReleased(date: String?, today: java.time.LocalDate = java.time.LocalDate.now()): Boolean {
+    val parsed = runCatching { java.time.LocalDate.parse(date?.trim().orEmpty().take(10)) }.getOrNull() ?: return false
+    return parsed.isAfter(today)
+}
+
+/** Cards only carry a year, so only a year after this one is certain to be unreleased. */
+internal fun isNotYetReleasedYear(year: String?, today: java.time.LocalDate = java.time.LocalDate.now()): Boolean {
+    val value = year?.trim()?.take(4)?.toIntOrNull() ?: return false
+    return value > today.year
+}
+
 internal fun formatReleaseDate(value: String?): String? {
     val parts = value?.trim()?.split('-') ?: return null
     if (parts.size != 3) return value?.takeIf { it.isNotBlank() }

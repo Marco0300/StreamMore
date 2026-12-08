@@ -1765,6 +1765,24 @@ private fun Ribbon(label: String) {
     )
 }
 
+internal val UnreleasedRed = Color(0xFFD62839)
+
+/** Red tag laid over artwork for titles and episodes that have not come out yet. */
+@Composable
+internal fun NotReleasedBadge(modifier: Modifier = Modifier) {
+    Text(
+        "NOT RELEASED YET",
+        color = Color.White,
+        fontSize = Fs.Caption,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        modifier = modifier
+            .testTag("not-released")
+            .background(UnreleasedRed, RoundedCornerShape(3.dp))
+            .padding(horizontal = 6.dp, vertical = 3.dp),
+    )
+}
+
 @Composable
 private fun WatchProgress(percent: Double) {
     Box(Modifier.fillMaxWidth().height(4.dp).background(Color(0xFF3A3050))) {
@@ -1818,6 +1836,7 @@ internal fun MediaCardView(
                     contentScale = ContentScale.Crop,
                 )
                 card.ribbon?.let { Box(Modifier.align(Alignment.TopStart)) { Ribbon(it) } }
+                if (isNotYetReleasedYear(card.year)) NotReleasedBadge(Modifier.align(Alignment.BottomStart).padding(6.dp))
                 if (card.percent > 0.0) Box(Modifier.align(Alignment.BottomCenter)) { WatchProgress(card.percent) }
             }
         }
@@ -3134,6 +3153,10 @@ internal fun DetailScreen(
                         ).joinToString(" · "),
                         color = Muted, fontSize = Fs.Body,
                     )
+                    if (isNotYetReleased(detail.releaseDate)) {
+                        Spacer(Modifier.height(6.dp))
+                        NotReleasedBadge()
+                    }
                     if (detail.genres.isNotEmpty()) {
                         Text(
                             "Genre · ${detail.genres.joinToString(" · ")}",
@@ -3258,7 +3281,7 @@ internal fun DetailScreen(
 }
 
 @Composable
-private fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
+internal fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
     TvCard(
         onClick,
         Modifier.fillMaxWidth(),
@@ -3289,6 +3312,9 @@ private fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
                                 .background(if (episode.watched) Purple else Purple.copy(alpha = 0.9f)),
                         )
                     }
+                }
+                if (isNotYetReleased(episode.airDate)) {
+                    NotReleasedBadge(Modifier.align(Alignment.TopStart).padding(4.dp))
                 }
                 if (episode.watched) {
                     Surface(
