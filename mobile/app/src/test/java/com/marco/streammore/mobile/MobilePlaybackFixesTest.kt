@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -80,9 +81,14 @@ class MobilePlaybackFixesTest {
     }
 
     @Test
-    fun preparingOverlayRenders() {
+    fun preparingOverlayRendersAsTextWhenAnimationsAreOff() {
+        // With animations off the overlay shows words instead of the clip. The clip
+        // itself needs a real video surface, which the CI runner does not have.
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        android.provider.Settings.Global.putFloat(context.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
         compose.setContent { MaterialTheme(colorScheme = StreammoreScheme) { PreparingStreamOverlay() } }
         compose.onNodeWithTag("preparing-stream").assertExists()
+        compose.onNodeWithText("Preparing your stream").assertExists()
     }
 
     @Test
