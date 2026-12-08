@@ -20,11 +20,14 @@ jobs:
       - name: Check out tagged source
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Set up Java 21
+        # 21, not 17: on 17 Robolectric cannot load BluetoothDevice$BluetoothAddress,
+        # which Media3's Spatializer reaches when a test builds a player (same fix as
+        # tv-release.yml). The APK still compiles to Java 17 bytecode.
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
