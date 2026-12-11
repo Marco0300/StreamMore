@@ -128,8 +128,9 @@ jobs:
           body: |
             ## Streammore TV v${{ env.TAG_VERSION }} — Release Notes
 
-            - Titles and episodes that are not out yet now show a red "Not released yet" badge on their artwork.
-            - Poster cards flag titles from a future year; episode lists and detail pages use the exact release date.
+            - Hold OK on an episode to recache it: the stored copy is deleted and downloaded again.
+            - The episode row shows download progress while it recaches, and a green "Ready" tag when it is done.
+            - Progress and Ready only show for the profile that started the recache, and Ready clears once you watch it.
 
             SHA-256: `${{ env.SHA256 }}`
 

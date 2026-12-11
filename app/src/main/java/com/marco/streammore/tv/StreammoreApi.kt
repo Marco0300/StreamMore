@@ -272,6 +272,23 @@ class StreammoreApi(
         runCatching { clearWatching(profileId, playbackId) }
     }
 
+    /**
+     * Asks Ownstream (through Streammore, which holds its token) to delete its copy of an
+     * episode and fetch it again. Returns the job id to follow.
+     */
+    suspend fun recacheEpisode(profileId: String, tmdbId: Int, season: Int, episode: Int): String {
+        val body = JSONObject()
+            .put("profileId", profileId)
+            .put("kind", "tv")
+            .put("tmdb", tmdbId)
+            .put("season", season)
+            .put("episode", episode)
+        return post("/api/ownstream/recache", body).stringOrNull("job")
+            ?: throw IllegalStateException("The server did not start a recache.")
+    }
+
+    internal suspend fun recacheJob(job: String): RecacheStatus = get("/api/ownstream/jobs/${enc(job)}").toRecacheStatus(job)
+
     suspend fun removeProgress(profileId: String, mediaType: String, tmdbId: Int): Boolean = withContext(Dispatchers.IO) {
         val params = "profileId=${enc(profileId)}&mediaType=${enc(mediaType)}&tmdbId=$tmdbId"
         delete("/api/progress?$params").optBoolean("ok", false)
