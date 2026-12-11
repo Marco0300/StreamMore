@@ -128,9 +128,8 @@ jobs:
           body: |
             ## Streammore TV v${{ env.TAG_VERSION }} — Release Notes
 
-            - Hold OK on an episode to recache it: the stored copy is deleted and downloaded again.
-            - The episode row shows download progress while it recaches, and a green "Ready" tag when it is done.
-            - Progress and Ready only show for the profile that started the recache, and Ready clears once you watch it.
+            - Fixed recache progress staying at 0% while the episode was downloading.
+            - When the download size isn't known yet, the episode row shows how much has arrived (for example "Downloading · 123 MB").
 
             SHA-256: `${{ env.SHA256 }}`
 

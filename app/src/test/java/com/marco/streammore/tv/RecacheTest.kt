@@ -32,7 +32,7 @@ class RecacheTest {
     @Test
     fun ownstreamJobsAreReadWhileFetchingAndWhenFinished() {
         val fetching = JSONObject(
-            """{"state":"fetching","progress":0.42,"transfer":{"pct":42.7,"bytes":1,"total":2,"speedBps":5,"etaSec":125,"provider":"torbox","label":"x"}}""",
+            """{"state":"fetching","progress":0.42,"transfer":{"pct":42.7,"bytes":427,"total":1000,"speedBps":5,"etaSec":125,"provider":"torbox","label":"x"}}""",
         ).toRecacheStatus("j1")
         assertEquals(RecacheState.Running, fetching.state)
         assertEquals(42, fetching.percent)
@@ -47,6 +47,33 @@ class RecacheTest {
         assertEquals("Ready to watch", recacheLabel(ready))
 
         assertEquals(RecacheState.Failed, JSONObject("""{"state":"cancelled"}""").toRecacheStatus("j1").state)
+    }
+
+    @Test
+    fun downloadPercentDoesNotStickAtZero() {
+        // What Ownstream sends the moment fetching starts: no size yet, job progress 0.05.
+        val starting = JSONObject(
+            """{"state":"fetching","progress":0.05,"transfer":{"pct":null,"bytes":0,"total":0,"etaSec":null}}""",
+        ).toRecacheStatus("j1")
+        assertNull(starting.percent)
+        assertEquals("Downloading", recacheLabel(starting))
+
+        // pct sent as a fraction is read as a fraction, not rounded down to 0%.
+        val fraction = JSONObject("""{"state":"fetching","progress":0.05,"transfer":{"pct":0.37}}""").toRecacheStatus("j1")
+        assertEquals(37, fraction.percent)
+
+        // Bytes over total wins over pct, whatever scale pct is on.
+        val sized = JSONObject(
+            """{"state":"fetching","progress":0.05,"transfer":{"pct":0.6,"bytes":150000000,"total":250000000}}""",
+        ).toRecacheStatus("j1")
+        assertEquals(60, sized.percent)
+
+        // Size unknown: show how much has come in instead of a stuck percentage.
+        val unsized = JSONObject(
+            """{"state":"fetching","progress":0.05,"transfer":{"pct":null,"bytes":123400000,"total":0}}""",
+        ).toRecacheStatus("j1")
+        assertNull(unsized.percent)
+        assertEquals("Downloading · 123 MB", recacheLabel(unsized))
     }
 
     @Test
