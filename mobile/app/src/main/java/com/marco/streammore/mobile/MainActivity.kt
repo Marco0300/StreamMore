@@ -19,6 +19,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -398,6 +399,23 @@ private fun MobileSystemBars(screen: TvScreen) {
 internal fun StreammoreMobileApp() {
     val context = LocalContext.current
     val api = remember(context) { StreammoreApi(context.applicationContext) }
+    val recaches = remember(context) { RecacheTracker(context.applicationContext) }
+    // Follow recaches this phone started until Ownstream says they are ready or failed.
+    LaunchedEffect(recaches) {
+        while (true) {
+            recaches.running().forEach { (key, status) ->
+                runCatching { api.recacheJob(status.job) }
+                    .onSuccess { recaches.put(key, it) }
+                    .onFailure { failure ->
+                        // The job is gone (Ownstream restarted); there is nothing left to follow.
+                        if (failure.message?.contains("404") == true || failure.message?.contains("not found", true) == true) {
+                            recaches.put(key, status.copy(state = RecacheState.Failed))
+                        }
+                    }
+            }
+            delay(if (recaches.running().isEmpty()) 5_000 else 2_000)
+        }
+    }
     val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf<TvScreen>(TvScreen.Login) }
     var profiles by remember { mutableStateOf<List<Profile>>(emptyList()) }
@@ -585,6 +603,7 @@ internal fun StreammoreMobileApp() {
         year: String? = null,
     ) = scope.launch {
         val id = profileId ?: return@launch
+        if (mediaType == "tv") recaches.clearWhenWatched(id, tmdbId, season, episode)
         val playbackId = "${System.currentTimeMillis()}-${mediaType}-${tmdbId}"
         error = null
         playerReturn = if (screen is TvScreen.Player) playerReturn else screen
@@ -911,6 +930,16 @@ internal fun StreammoreMobileApp() {
                             { profileId?.let { id -> scope.launch { val added = api.toggleList(id, MediaCard(active.mediaType, active.tmdbId, active.title, active.poster, active.backdrop, active.year, active.rating)); detail = active.copy(inMyList = added) } } },
                             { playTrailer(active.mediaType, active.tmdbId, active.title) },
                             { value -> profileId?.let { id -> scope.launch { detail = active.copy(myRating = api.rate(id, active.mediaType, active.tmdbId, value)) } } },
+                            recacheStatus = { season, episode -> recaches.status(profileId, active.tmdbId, season, episode) },
+                            onRecache = { season, episode ->
+                                val id = profileId
+                                if (id != null) scope.launch {
+                                    val key = recacheKey(id, active.tmdbId, season, episode)
+                                    runCatching { api.recacheEpisode(id, active.tmdbId, season, episode) }
+                                        .onSuccess { job -> recaches.put(key, RecacheStatus(job, RecacheState.Running, stage = "resolving")) }
+                                        .onFailure { error = it.message ?: "Couldn't start the recache. Try again." }
+                                }
+                            },
                         )
                     }
                     is TvScreen.Player -> PlayerScreen(
@@ -1158,6 +1187,7 @@ internal fun TvCard(
  * [focused] flag rather than of live focus ownership, so it can be rendered and
  * inspected in isolation.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun TvCardSurface(
     focused: Boolean,
@@ -1196,7 +1226,8 @@ internal fun TvCardSurface(
                 else -> false
             }
         }
-        .clickable(onClick = onClick)
+        // Touch: a press-and-hold is the long press. The key handler above covers a D-pad.
+        .combinedClickable(onClick = onClick, onLongClick = onLongClick)
 
     Card(
         modifier = cardInteractionModifier,
@@ -2306,7 +2337,18 @@ internal fun DetailScreen(
     onList: () -> Unit,
     onTrailer: () -> Unit,
     onRate: (String?) -> Unit,
+    recacheStatus: (season: Int, episode: Int) -> RecacheStatus? = { _, _ -> null },
+    onRecache: (season: Int, episode: Int) -> Unit = { _, _ -> },
 ) {
+    var recacheAsk by remember(detail.tmdbId) { mutableStateOf<Pair<Int, Episode>?>(null) }
+    recacheAsk?.let { (season, episode) ->
+        RecacheDialog(
+            season = season,
+            episode = episode,
+            onConfirm = { onRecache(season, episode.number); recacheAsk = null },
+            onDismiss = { recacheAsk = null },
+        )
+    }
     var selectedSeason by remember(detail.tmdbId) { mutableStateOf(detail.resumeSeason ?: detail.seasons.firstOrNull()?.number ?: 1) }
     // Opening a title otherwise leaves nothing focused, so the first D-pad press
     // lands on "Back" and pressing OK appears to do nothing. Start on Play.
@@ -2423,7 +2465,11 @@ internal fun DetailScreen(
                     }
                 }
                 items(episodes) { episode ->
-                    EpisodeRow(episode) { onEpisode(selectedSeason, episode.number) }
+                    EpisodeRow(
+                        episode,
+                        recache = recacheStatus(selectedSeason, episode.number),
+                        onLongClick = { recacheAsk = selectedSeason to episode },
+                    ) { onEpisode(selectedSeason, episode.number) }
                 }
             }
 
@@ -2443,12 +2489,18 @@ internal fun DetailScreen(
 }
 
 @Composable
-internal fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
+internal fun EpisodeRow(
+    episode: Episode,
+    recache: RecacheStatus? = null,
+    onLongClick: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     TvCard(
         onClick,
         Modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.Start,
+        onLongClick = onLongClick,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Box(Modifier.width(112.dp).height(82.dp)) {
@@ -2487,6 +2539,15 @@ internal fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
                         Text("WATCHED", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 3.dp))
                     }
                 }
+                if (recache?.state == RecacheState.Ready) {
+                    Surface(
+                        Modifier.align(Alignment.TopEnd).padding(5.dp).testTag("recache-ready"),
+                        color = ReadyGreen,
+                        shape = RoundedCornerShape(3.dp),
+                    ) {
+                        Text("READY", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 3.dp))
+                    }
+                }
             }
             Column(Modifier.padding(start = 16.dp).weight(1f)) {
                 Text(
@@ -2497,9 +2558,76 @@ internal fun EpisodeRow(episode: Episode, onClick: () -> Unit) {
                 episode.airDate?.let { date ->
                     Text("Release date: ${formatReleaseDate(date) ?: date}", color = Purple, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                episode.overview?.takeIf { it.isNotBlank() }?.let {
-                    Spacer(Modifier.height(4.dp))
-                    Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (recache != null) {
+                    RecacheProgress(recache)
+                } else {
+                    episode.overview?.takeIf { it.isNotBlank() }?.let {
+                        Spacer(Modifier.height(4.dp))
+                        Text(it, color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val ReadyGreen = Color(0xFF1E8E4E)
+
+/** The recache bar and its words, under the episode title, for the profile that asked. */
+@Composable
+private fun RecacheProgress(status: RecacheStatus) {
+    Spacer(Modifier.height(6.dp))
+    if (status.state == RecacheState.Running) {
+        Box(
+            Modifier
+                .fillMaxWidth(0.8f)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color(0xFF3A3050))
+                .testTag("recache-progress"),
+        ) {
+            Box(Modifier.fillMaxWidth(((status.percent ?: 0) / 100f).coerceIn(0.02f, 1f)).height(4.dp).background(Purple))
+        }
+        Spacer(Modifier.height(4.dp))
+    }
+    Text(
+        recacheLabel(status),
+        color = when (status.state) {
+            RecacheState.Ready -> Color(0xFF6FD69B)
+            RecacheState.Failed -> ErrorText
+            RecacheState.Running -> TextPrimary
+        },
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+/** Asked after holding an episode, so a long press is never destructive by itself. */
+@Composable
+private fun RecacheDialog(season: Int, episode: Episode, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            color = Panel,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(2.dp, Purple),
+            modifier = Modifier.widthIn(max = 460.dp).testTag("recache-dialog"),
+        ) {
+            Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Recache S${season}E${episode.number}?", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Deletes the stored copy of \"${episode.name}\" and downloads it again. Use this when the episode won't play or looks wrong. It can take a few minutes.",
+                    color = Muted,
+                    fontSize = 14.sp,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvButton(onClick = onDismiss) {
+                        Text("Cancel", color = TextPrimary)
+                    }
+                    TvButton(onClick = onConfirm, primary = true) {
+                        Text("Recache", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }

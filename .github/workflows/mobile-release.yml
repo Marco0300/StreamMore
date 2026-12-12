@@ -98,10 +98,10 @@ jobs:
           body: |
             Streammore Mobile v${{ env.TAG_VERSION }}
 
-            - Lock-screen and notification controls, and picture-in-picture when you leave the app mid-play.
-            - A next-episode button in the player, and the "Preparing your stream" clip while a new Ownstream title loads.
-            - A red "Not released yet" badge on titles and episodes that are not out yet.
-            - Fixes: Ownstream titles no longer time out, a failing source switches to the next one, "null" no longer shows as text, and the login cookie only goes to Streammore.
+            - Press and hold an episode to recache it: the stored copy is deleted and downloaded again.
+            - The episode row shows download progress while it recaches, and a green "Ready" tag when it is done.
+            - Progress and Ready only show for the profile that started the recache, and Ready clears once you watch it.
+            - Press and hold now works on the touchscreen, so holding a poster opens its menu too.
 
             SHA-256: `${{ env.SHA256 }}`
           files: ${{ env.ASSET_PATH }}

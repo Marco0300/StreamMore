@@ -77,6 +77,16 @@ class RecacheTest {
     }
 
     @Test
+    fun liveOwnstreamTransferShowsItsPercentage() {
+        // Relayed by Streammore from a real recache on 2026-12-12: pct is a fraction and lags behind.
+        val live = JSONObject(
+            """{"job":"4b4f","state":"fetching","progress":0.3,"msg":"","finished":false,"transfer":{"pct":0.2678968050572356,"bytes":70085272,"total":261612945,"speedBps":520564,"etaSec":368},"result":null}""",
+        ).toRecacheStatus("4b4f")
+        assertEquals(26, live.percent)
+        assertEquals("Downloading 26% · 7 min left", recacheLabel(live))
+    }
+
+    @Test
     fun statusBelongsToTheProfileThatAskedAndSurvivesARestart() {
         val tracker = RecacheTracker(context)
         tracker.put(recacheKey("kid", 89905, 1, 1), RecacheStatus("j1", RecacheState.Ready))
