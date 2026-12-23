@@ -154,6 +154,18 @@ class ScreenshotTest {
     }
 
     @Test
+    @Config(qualifiers = "w411dp-h915dp-xhdpi")
+    fun profilesWithAddTile() = shot("03b-profiles-add") {
+        ProfileScreen(List(7) { Profile("p$it", "Profile $it", ProfileAvatars[it], kids = it == 6) }, null, onAdd = {}) { }
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h915dp-xhdpi")
+    fun addProfile() = shot("03c-add-profile") {
+        AddProfileScreen("🦄", saving = false, error = "Profile limit reached (8)", onCancel = {}) { _, _, _ -> }
+    }
+
+    @Test
     fun home() = shot("04-home") {
         HomeScreen(rows = Fake.rows, onCard = { })
     }

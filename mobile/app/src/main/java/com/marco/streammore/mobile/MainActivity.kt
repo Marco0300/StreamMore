@@ -281,6 +281,7 @@ internal fun formatLiveProgrammeTime(milliseconds: Long): String =
 internal sealed interface TvScreen {
     data object Login : TvScreen
     data object Profiles : TvScreen
+    data object AddProfile : TvScreen
     data class ProfilePin(val profileId: String) : TvScreen
     data object Home : TvScreen
     data class Browse(val mediaType: String) : TvScreen
@@ -318,6 +319,7 @@ internal sealed interface TvScreen {
 private fun routeStateKey(screen: TvScreen): String = when (screen) {
     TvScreen.Home -> "home"
     TvScreen.Profiles -> "profiles"
+    TvScreen.AddProfile -> "add-profile"
     TvScreen.Login -> "login"
     is TvScreen.ProfilePin -> "profile-pin:${screen.profileId}"
     is TvScreen.Browse -> "browse:${screen.mediaType}"
@@ -420,6 +422,7 @@ internal fun StreammoreMobileApp() {
     var screen by remember { mutableStateOf<TvScreen>(TvScreen.Login) }
     var profiles by remember { mutableStateOf<List<Profile>>(emptyList()) }
     var pendingProfile by remember { mutableStateOf<Profile?>(null) }
+    var profileSaving by remember { mutableStateOf(false) }
     var profileId by remember { mutableStateOf<String?>(null) }
     var rows by remember { mutableStateOf<List<HomeRow>>(emptyList()) }
     var billboard by remember { mutableStateOf<Billboard?>(null) }
@@ -481,6 +484,20 @@ internal fun StreammoreMobileApp() {
         runCatching { api.profiles() }.onSuccess { profiles = it; screen = TvScreen.Profiles }
             .onFailure { error = it.message ?: "Could not load profiles" }
         loading = false
+    }
+    fun createProfile(name: String, avatar: String, kids: Boolean) {
+        if (profileSaving) return
+        profileSaving = true
+        scope.launch {
+            error = null
+            runCatching { api.createProfile(name, avatar, kids) }
+                .onSuccess { created ->
+                    profiles = profiles + created
+                    if (screen is TvScreen.AddProfile) screen = TvScreen.Profiles
+                }
+                .onFailure { error = it.message ?: "Couldn't add the profile. Try again." }
+            profileSaving = false
+        }
     }
     fun loadHome(id: String) = scope.launch {
         error = null
@@ -794,12 +811,20 @@ internal fun StreammoreMobileApp() {
                 routeStateHolder.SaveableStateProvider(routeStateKey(screen)) {
                     when (val current = screen) {
                     TvScreen.Login -> LoginScreen(loading, error) { email, password -> scope.launch { error = null; loading = true; runCatching { api.login(email, password) }.onSuccess { loadProfiles() }.onFailure { error = it.message ?: "Sign-in failed" }; loading = false } }
-                    TvScreen.Profiles -> ProfileScreen(profiles, error) { profile ->
+                    TvScreen.Profiles -> ProfileScreen(profiles, error, onAdd = { error = null; screen = TvScreen.AddProfile }) { profile ->
                         if (profile.kids && profile.hasPin) {
                             pendingProfile = profile
                             screen = TvScreen.ProfilePin(profile.id)
                         } else loadHome(profile.id)
                     }
+                    TvScreen.AddProfile -> AddProfileScreen(
+                        // Not recomputed when the new profile joins the list.
+                        initialAvatar = remember { suggestedAvatar(profiles) },
+                        saving = profileSaving,
+                        error = error,
+                        onCancel = { error = null; screen = TvScreen.Profiles },
+                        onCreate = ::createProfile,
+                    )
                     is TvScreen.ProfilePin -> {
                         val profile = pendingProfile ?: profiles.firstOrNull { it.id == current.profileId }
                         if (profile == null) ProfileScreen(profiles, error) { loadHome(it.id) }
@@ -1028,7 +1053,7 @@ internal fun StreammoreMobileApp() {
                 }
                 }
                 if (loading && screen !is TvScreen.Player) CircularProgressIndicator(Modifier.align(Alignment.Center), color = Purple)
-                if (error != null && screen !is TvScreen.Login && screen !is TvScreen.Live && screen !is TvScreen.Detail && screen !is TvScreen.Player) {
+                if (error != null && screen !is TvScreen.Login && screen !is TvScreen.AddProfile && screen !is TvScreen.Live && screen !is TvScreen.Detail && screen !is TvScreen.Player) {
                     ErrorBanner(error!!, Modifier.align(Alignment.BottomCenter))
                 }
                 if (availableUpdate != null && !updateDismissed) {
@@ -1476,6 +1501,10 @@ internal fun ProfilePinScreen(profile: Profile, error: String?, onSubmit: (Strin
 /** Diameter of a profile avatar on the picker. */
 private val ProfileAvatarSize = 142.dp
 
+/** Used above [LargeProfileTiles] tiles, so three fit side by side on a phone. */
+private val ProfileAvatarSizeSmall = 100.dp
+private const val LargeProfileTiles = 4
+
 /**
  * Fraction of the avatar disc that the glyph's measured box should fill. The server
  * only stores emoji (`PROFILE_AVATARS`), whose artwork is smaller than its em box, so
@@ -1600,40 +1629,60 @@ internal fun AvatarGlyph(profile: Profile, size: Dp, color: Color = TextPrimary)
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-internal fun ProfileScreen(profiles: List<Profile>, error: String?, onSelect: (Profile) -> Unit) {
+internal fun ProfileScreen(
+    profiles: List<Profile>,
+    error: String?,
+    onAdd: (() -> Unit)? = null,
+    onSelect: (Profile) -> Unit,
+) {
+    val canAdd = onAdd != null && profiles.size < MaxProfiles
+    // A null tile is "Add profile".
+    val tiles: List<Profile?> = if (canAdd) profiles + null else profiles
+    val large = tiles.size <= LargeProfileTiles
+    val avatarSize = if (large) ProfileAvatarSize else ProfileAvatarSizeSmall
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(vertical = 24.dp, horizontal = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             Text("Who's watching?", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
             Spacer(Modifier.height(28.dp))
             if (profiles.isEmpty()) {
-                Text("No profiles are available for this account.", color = Muted)
-            } else {
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(20.dp),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    profiles.forEach { profile ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(154.dp)) {
-                            TvCard(
-                                { onSelect(profile) },
-                                Modifier.size(ProfileAvatarSize),
-                                shape = CircleShape,
-                            ) {
-                                AvatarGlyph(profile, ProfileAvatarSize)
-                            }
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                profile.name,
-                                color = TextPrimary,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (profile.kids) Text("KIDS", color = WarnYellow, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    if (canAdd) "Add a profile to start watching." else "No profiles are available for this account.",
+                    color = Muted,
+                )
+                Spacer(Modifier.height(20.dp))
+            }
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(if (large) 20.dp else 12.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                tiles.forEach { profile ->
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.width(if (large) 154.dp else 104.dp),
+                    ) {
+                        TvCard(
+                            { if (profile != null) onSelect(profile) else onAdd?.invoke() },
+                            Modifier.size(avatarSize).testTag(if (profile == null) "add-profile" else "profile-${profile.id}"),
+                            shape = CircleShape,
+                        ) {
+                            if (profile != null) AvatarGlyph(profile, avatarSize)
+                            else AvatarGlyph(Profile("add", "+"), avatarSize, Muted)
                         }
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            profile?.name ?: "Add profile",
+                            color = if (profile == null) Muted else TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (profile?.kids == true) Text("KIDS", color = WarnYellow, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }

@@ -98,10 +98,8 @@ jobs:
           body: |
             Streammore Mobile v${{ env.TAG_VERSION }}
 
-            - Press and hold an episode to recache it: the stored copy is deleted and downloaded again.
-            - The episode row shows download progress while it recaches, and a green "Ready" tag when it is done.
-            - Progress and Ready only show for the profile that started the recache, and Ready clears once you watch it.
-            - Press and hold now works on the touchscreen, so holding a poster opens its menu too.
+            - Add profiles on the phone: "Who's watching?" now has an "Add profile" tile, with a name, an avatar and a Kids switch.
+            - Profiles wrap onto rows instead of scrolling sideways, so all of them are easy to find.
 
             SHA-256: `${{ env.SHA256 }}`
           files: ${{ env.ASSET_PATH }}
