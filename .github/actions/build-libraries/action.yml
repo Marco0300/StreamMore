@@ -1,0 +1,33 @@
+name: Restore build libraries
+description: >
+  Restores the libraries the TV and mobile builds download. Only cache-libraries.yml saves
+  them, on main, because GitHub does not let one tag's build read a cache saved by another.
+outputs:
+  key:
+    description: The exact cache key for the current build files
+    value: ${{ steps.key.outputs.key }}
+  exact:
+    description: "'true' when the cache matches the current build files"
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      # Version bumps are left out, or every release would need a new cache.
+      run: |
+        hash="$(cat build.gradle.kts settings.gradle.kts app/build.gradle.kts \
+          mobile/build.gradle.kts mobile/settings.gradle.kts mobile/app/build.gradle.kts \
+          gradle/wrapper/gradle-wrapper.properties mobile/gradle/wrapper/gradle-wrapper.properties \
+          | grep -vE 'versionCode|versionName =' | sha256sum | cut -c1-16)"
+        echo "key=build-libraries-v1-$hash" >> "$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@v4
+      with:
+        # Keep this list the same as in cache-libraries.yml: it is part of the cache's identity.
+        path: |
+          ~/.gradle/caches/modules-2
+          ~/.gradle/wrapper
+          ~/.m2/repository/org/robolectric
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: build-libraries-v1-

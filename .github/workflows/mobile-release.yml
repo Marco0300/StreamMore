@@ -42,6 +42,12 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
 
+      - name: Restore build libraries
+        uses: ./.github/actions/build-libraries
+
+      - name: Fetch the test library
+        run: bash .github/scripts/fetch-test-library.sh mobile
+
       - name: Run unit test suite
         working-directory: mobile
         run: ./gradlew testDebugUnitTest lintDebug --no-daemon

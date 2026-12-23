@@ -1,0 +1,67 @@
+name: Cache build libraries
+
+# Keeps the libraries both release builds need, so a release does not depend on Maven
+# Central being reachable at that moment. GitHub drops a cache nobody has read for 7 days,
+# so the schedule reads it twice a week, and downloads again only if it is gone.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.gradle.kts'
+      - '**/gradle-wrapper.properties'
+      - '.github/actions/build-libraries/**'
+      - '.github/scripts/fetch-test-library.sh'
+      - '.github/workflows/cache-libraries.yml'
+  schedule:
+    - cron: '17 3 * * 1,4'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-libraries
+
+jobs:
+  cache:
+    name: Download and cache
+    # Only a cache saved on main can be read by every release tag.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore build libraries
+        id: libraries
+        uses: ./.github/actions/build-libraries
+
+      - name: Set up Java 21
+        if: steps.libraries.outputs.exact != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        if: steps.libraries.outputs.exact != 'true'
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Download the TV libraries
+        if: steps.libraries.outputs.exact != 'true'
+        run: bash .github/scripts/fetch-test-library.sh . assembleDebug lintDebug
+
+      - name: Download the mobile libraries
+        if: steps.libraries.outputs.exact != 'true'
+        run: bash .github/scripts/fetch-test-library.sh mobile assembleDebug lintDebug
+
+      - name: Save build libraries
+        if: steps.libraries.outputs.exact != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+            ~/.m2/repository/org/robolectric
+          key: ${{ steps.libraries.outputs.key }}
