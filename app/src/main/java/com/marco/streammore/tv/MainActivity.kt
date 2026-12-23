@@ -358,6 +358,7 @@ internal fun formatLiveProgrammeTime(milliseconds: Long): String =
 internal sealed interface TvScreen {
     data object Login : TvScreen
     data object Profiles : TvScreen
+    data object AddProfile : TvScreen
     data class ProfilePin(val profileId: String) : TvScreen
     data object Home : TvScreen
     data class Browse(val mediaType: String) : TvScreen
@@ -408,6 +409,7 @@ private val LocalSideNavReturnFocusRequester = staticCompositionLocalOf<androidx
 private fun routeStateKey(screen: TvScreen): String = when (screen) {
     TvScreen.Home -> "home"
     TvScreen.Profiles -> "profiles"
+    TvScreen.AddProfile -> "add-profile"
     TvScreen.Login -> "login"
     is TvScreen.ProfilePin -> "profile-pin:${screen.profileId}"
     is TvScreen.Browse -> "browse:${screen.mediaType}"
@@ -458,6 +460,8 @@ internal fun StreammoreTvApp() {
     var screen by remember { mutableStateOf<TvScreen>(TvScreen.Login) }
     var profiles by remember { mutableStateOf<List<Profile>>(emptyList()) }
     var pendingProfile by remember { mutableStateOf<Profile?>(null) }
+    var newProfileId by remember { mutableStateOf<String?>(null) }
+    var profileSaving by remember { mutableStateOf(false) }
     var profileId by remember { mutableStateOf<String?>(null) }
     var rows by remember { mutableStateOf<List<HomeRow>>(emptyList()) }
     var billboard by remember { mutableStateOf<Billboard?>(null) }
@@ -541,6 +545,22 @@ internal fun StreammoreTvApp() {
             }
             .onFailure { error = it.message ?: "Could not load profiles" }
         loading = false
+    }
+
+    fun createProfile(name: String, avatar: String, kids: Boolean) {
+        if (profileSaving) return
+        profileSaving = true
+        scope.launch {
+            error = null
+            runCatching { api.createProfile(name, avatar, kids) }
+                .onSuccess { created ->
+                    profiles = profiles + created
+                    newProfileId = created.id
+                    if (screen is TvScreen.AddProfile) screen = TvScreen.Profiles
+                }
+                .onFailure { error = it.message ?: "Couldn't add the profile. Try again." }
+            profileSaving = false
+        }
     }
 
     /**
@@ -1031,12 +1051,26 @@ internal fun StreammoreTvApp() {
                             loadProfiles()
                         }.onFailure { error = it.message ?: "Sign-in failed" }; loading = false } },
                     )
-                    TvScreen.Profiles -> ProfileScreen(profiles, error) { profile ->
+                    TvScreen.Profiles -> ProfileScreen(
+                        profiles,
+                        error,
+                        focusProfileId = newProfileId,
+                        onAdd = { error = null; screen = TvScreen.AddProfile },
+                    ) { profile ->
+                        newProfileId = null
                         if (profile.kids && profile.hasPin) {
                             pendingProfile = profile
                             screen = TvScreen.ProfilePin(profile.id)
                         } else loadHome(profile.id)
                     }
+                    TvScreen.AddProfile -> AddProfileScreen(
+                        // Not recomputed when the new profile joins the list.
+                        initialAvatar = remember { suggestedAvatar(profiles) },
+                        saving = profileSaving,
+                        error = error,
+                        onCancel = { error = null; screen = TvScreen.Profiles },
+                        onCreate = ::createProfile,
+                    )
                     is TvScreen.ProfilePin -> {
                         val profile = pendingProfile ?: profiles.firstOrNull { it.id == current.profileId }
                         if (profile == null) ProfileScreen(profiles, error) { loadHome(it.id) }
@@ -1325,7 +1359,7 @@ internal fun StreammoreTvApp() {
                 }
                 }
                 if (loading && screen !is TvScreen.Player) CircularProgressIndicator(Modifier.align(Alignment.Center), color = Purple)
-                if (error != null && screen !is TvScreen.Login && screen !is TvScreen.Live && screen !is TvScreen.Detail && screen !is TvScreen.Player && screen !is TvScreen.Upcoming && screen !is TvScreen.Person) {
+                if (error != null && screen !is TvScreen.Login && screen !is TvScreen.AddProfile && screen !is TvScreen.Live && screen !is TvScreen.Detail && screen !is TvScreen.Player && screen !is TvScreen.Upcoming && screen !is TvScreen.Person) {
                     var retry: (() -> Unit)? = null
                     when (val shown = screen) {
                         TvScreen.Home -> profileId?.let { id -> retry = { error = null; loadHome(id) } }
@@ -2126,8 +2160,10 @@ internal fun ProfilePinScreen(profile: Profile, error: String?, onSubmit: (Strin
     }
 }
 
-/** Diameter of a profile avatar on the picker. */
+/** Diameter of a profile avatar on the picker, and when the tiles need two rows. */
 private val ProfileAvatarSize = 142.dp
+private val ProfileAvatarSizeSmall = 112.dp
+private const val ProfilesPerRow = 5
 
 /**
  * How much of the circle a single glyph should occupy. Measured against renders:
@@ -2165,34 +2201,63 @@ internal fun AvatarGlyph(profile: Profile, size: Dp, color: Color = TextPrimary)
 }
 
 @Composable
-internal fun ProfileScreen(profiles: List<Profile>, error: String?, onSelect: (Profile) -> Unit) {
+internal fun ProfileScreen(
+    profiles: List<Profile>,
+    error: String?,
+    /** A profile to put the focus on, such as one that was just added. */
+    focusProfileId: String? = null,
+    onAdd: (() -> Unit)? = null,
+    onSelect: (Profile) -> Unit,
+) {
+    val canAdd = onAdd != null && profiles.size < MaxProfiles
+    // A null tile is "Add profile".
+    val tiles: List<Profile?> = if (canAdd) profiles + null else profiles
+    val avatarSize = if (tiles.size > ProfilesPerRow) ProfileAvatarSizeSmall else ProfileAvatarSize
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(focusProfileId) {
+        if (focusProfileId != null) {
+            delay(80)
+            runCatching { focus.requestFocus() }
+        }
+    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text("Who's watching?", fontSize = Fs.Display, fontWeight = FontWeight.Bold, color = TextPrimary)
             Spacer(Modifier.height(28.dp))
             if (profiles.isEmpty()) {
-                Text("No profiles are available for this account.", color = Muted)
-            } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.Top) {
-                    profiles.forEach { profile ->
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(154.dp)) {
-                            TvCard(
-                                { onSelect(profile) },
-                                Modifier.size(ProfileAvatarSize),
-                                shape = CircleShape,
-                            ) {
-                                AvatarGlyph(profile, ProfileAvatarSize)
+                Text(
+                    if (canAdd) "Add a profile to start watching." else "No profiles are available for this account.",
+                    color = Muted,
+                )
+                Spacer(Modifier.height(20.dp))
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                tiles.chunked(ProfilesPerRow).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.Top) {
+                        row.forEach { profile ->
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(154.dp)) {
+                                TvCard(
+                                    { if (profile != null) onSelect(profile) else onAdd?.invoke() },
+                                    Modifier
+                                        .size(avatarSize)
+                                        .then(if (profile != null && profile.id == focusProfileId) Modifier.focusRequester(focus) else Modifier)
+                                        .testTag(if (profile == null) "add-profile" else "profile-${profile.id}"),
+                                    shape = CircleShape,
+                                ) {
+                                    if (profile != null) AvatarGlyph(profile, avatarSize)
+                                    else AvatarGlyph(Profile("", "+"), avatarSize, Muted)
+                                }
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    profile?.name ?: "Add profile",
+                                    color = if (profile == null) Muted else TextPrimary,
+                                    fontSize = Fs.BodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (profile?.kids == true) Text("KIDS", color = WarnYellow, fontSize = Fs.Caption, fontWeight = FontWeight.Bold)
                             }
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                profile.name,
-                                color = TextPrimary,
-                                fontSize = Fs.BodyLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (profile.kids) Text("KIDS", color = WarnYellow, fontSize = Fs.Caption, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

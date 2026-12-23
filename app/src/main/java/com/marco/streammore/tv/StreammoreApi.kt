@@ -347,6 +347,15 @@ class StreammoreApi(
         if (body.isNull("rating")) null else body.stringOrNull("rating")
     }
 
+    /** Add a profile to the signed-in account; the server answers with the new profile. */
+    suspend fun createProfile(name: String, avatar: String, kids: Boolean): Profile = withContext(Dispatchers.IO) {
+        post("/api/profiles", JSONObject().apply {
+            put("name", name)
+            put("avatar", avatar)
+            put("kids", kids)
+        }).toProfile()
+    }
+
     suspend fun unlockProfile(profileId: String, pin: String): Boolean = withContext(Dispatchers.IO) {
         post("/api/profiles/${enc(profileId)}/unlock", JSONObject().apply { put("pin", pin) })
         true

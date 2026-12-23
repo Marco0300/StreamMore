@@ -128,8 +128,8 @@ jobs:
           body: |
             ## Streammore TV v${{ env.TAG_VERSION }} — Release Notes
 
-            - Fixed recache progress staying at 0% while the episode was downloading.
-            - When the download size isn't known yet, the episode row shows how much has arrived (for example "Downloading · 123 MB").
+            - Add profiles on the TV: "Who's watching?" now has an "Add profile" tile, with a name, an avatar and a Kids switch.
+            - The profile picker wraps to two rows, so accounts with more than five profiles fit on screen.
 
             SHA-256: `${{ env.SHA256 }}`
 
