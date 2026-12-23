@@ -18,7 +18,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -33,7 +33,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -66,8 +65,6 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -237,12 +234,15 @@ internal fun mobileNavigationPlacement(widthDp: Int, heightDp: Int): MobileNavig
 
 internal fun mobilePlayerInitialChromeVisible(): Boolean = true
 
-internal fun mobileFullscreenLabel(maxFullscreen: Boolean): String =
-    if (maxFullscreen) "Exit fullscreen" else "Fullscreen"
+internal fun mobileFillLabel(fill: Boolean): String = if (fill) "Fit" else "Fill"
 
+/**
+ * Fit shows the whole picture. Fill crops the edges to use a tall landscape screen, which
+ * in portrait would throw away most of the picture, so portrait always fits.
+ */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal fun mobilePlayerResizeMode(maxFullscreen: Boolean): Int =
-    if (maxFullscreen) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+internal fun mobilePlayerResizeMode(fill: Boolean, portrait: Boolean): Int =
+    if (fill && !portrait) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
 
 internal fun media3PreferredAudioLanguage(): String = "en"
 
@@ -376,12 +376,22 @@ internal object MobilePip {
 private fun MobileSystemBars(screen: TvScreen) {
     val view = LocalView.current
     val activity = view.context as? Activity
-    DisposableEffect(screen, view) {
+    val mode = mobileSystemBarsMode(screen)
+    // Keyed on the mode, not the screen: moving to the next episode must not flash the bars.
+    DisposableEffect(mode, view) {
+        // Let the video run under a notch or camera hole instead of beside a black strip.
+        val window = activity?.window
+        val previousCutout = if (android.os.Build.VERSION.SDK_INT >= 28) window?.attributes?.layoutInDisplayCutoutMode else null
+        if (android.os.Build.VERSION.SDK_INT >= 28 && window != null && mode == MobileSystemBarsMode.ImmersivePlayback) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         val controller = activity?.window?.let { WindowCompat.getInsetsController(it, view) }
         val previousBehavior = controller?.systemBarsBehavior
         val systemBars = WindowInsetsCompat.Type.systemBars()
         if (controller != null) {
-            if (mobileSystemBarsMode(screen) == MobileSystemBarsMode.ImmersivePlayback) {
+            if (mode == MobileSystemBarsMode.ImmersivePlayback) {
                 controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 controller.hide(systemBars)
             } else {
@@ -389,6 +399,9 @@ private fun MobileSystemBars(screen: TvScreen) {
             }
         }
         onDispose {
+            if (android.os.Build.VERSION.SDK_INT >= 28 && window != null && previousCutout != null) {
+                window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = previousCutout }
+            }
             controller?.show(systemBars)
             if (controller != null && previousBehavior != null) {
                 controller.systemBarsBehavior = previousBehavior
@@ -806,7 +819,9 @@ internal fun StreammoreMobileApp() {
 
     MaterialTheme(colorScheme = StreammoreScheme) {
         MobileSystemBars(screen)
-        Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = Bg) {
+        // The player fills the whole screen and keeps its own controls clear of the edges.
+        val frame = if (screen is TvScreen.Player) Modifier.fillMaxSize() else Modifier.fillMaxSize().safeDrawingPadding()
+        Surface(frame, color = Bg) {
             Box(Modifier.fillMaxSize()) {
                 routeStateHolder.SaveableStateProvider(routeStateKey(screen)) {
                     when (val current = screen) {
@@ -2836,19 +2851,6 @@ internal fun PreparingStreamOverlay(modifier: Modifier = Modifier) {
     }
 }
 
-/** Jumps straight to the next episode without waiting for the end of this one. */
-@Composable
-internal fun NextEpisodeButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    TextButton(onClick = onClick, modifier = modifier.semantics { contentDescription = "Next episode" }) {
-        Icon(
-            painter = painterResource(R.drawable.ic_skip_next),
-            contentDescription = null,
-            tint = Color.White,
-            modifier = Modifier.size(24.dp),
-        )
-    }
-}
-
 @Composable
 internal fun LoadingScreen(error: String?) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2902,31 +2904,14 @@ internal fun PlayerScreen(
             preparingWaitPassed = true
         }
     }
-    var maxFullscreen by remember(source) { mutableStateOf(true) }
-    val playerView = LocalView.current
-    DisposableEffect(maxFullscreen, playerView) {
-        val controller = activity?.window?.let { WindowCompat.getInsetsController(it, playerView) }
-        val previousBehavior = controller?.systemBarsBehavior
-        val systemBars = WindowInsetsCompat.Type.systemBars()
-        if (controller != null) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            if (maxFullscreen) controller.hide(systemBars) else controller.show(systemBars)
-        }
-        onDispose {
-            controller?.show(systemBars)
-            if (controller != null && previousBehavior != null) {
-                controller.systemBarsBehavior = previousBehavior
-            }
-        }
-    }
+    // Kept across episodes, like the autoplay choice below.
+    var fillScreen by rememberSaveable { mutableStateOf(false) }
+    val configuration = LocalConfiguration.current
+    val portrait = mobileLayoutMode(configuration.screenWidthDp, configuration.screenHeightDp) == MobileLayoutMode.Portrait
     var chromeVisible by remember(source) { mutableStateOf(mobilePlayerInitialChromeVisible()) }
     var interactionTick by remember(source) { mutableStateOf(0) }
-    var qualityMenuOpen by remember(source) { mutableStateOf(false) }
-    var subtitleMenuOpen by remember(source) { mutableStateOf(false) }
-    var sourceMenuOpen by remember(source) { mutableStateOf(false) }
-    var episodeMenuOpen by remember(source) { mutableStateOf(false) }
-    var settingsMenuOpen by remember(source) { mutableStateOf(false) }
-    var autoNextEnabled by remember(source) { mutableStateOf(true) }
+    var panel by remember(source) { mutableStateOf<PlayerPanel?>(null) }
+    var autoNextEnabled by rememberSaveable { mutableStateOf(true) }
     var selectedSubtitle by remember(source) { mutableStateOf<String?>(null) }
     var selectedQualityLabel by remember(source) { mutableStateOf("Auto") }
     var availableQualities by remember(source) { mutableStateOf<List<AvailableVideoQuality>>(emptyList()) }
@@ -2938,16 +2923,15 @@ internal fun PlayerScreen(
     var playbackPosition by remember(source) { mutableStateOf(0L) }
     var playbackDuration by remember(source) { mutableStateOf(0L) }
     var isPlaying by remember(source) { mutableStateOf(true) }
+    var wantsToPlay by remember(source) { mutableStateOf(true) }
+    var buffering by remember(source) { mutableStateOf(true) }
     var skipLabel by remember(source) { mutableStateOf<String?>(null) }
     var skipTargetMs by remember(source) { mutableStateOf<Long?>(null) }
-    val qualityFocus = remember(source) { FocusRequester() }
-    val qualityOptionFocus = remember(source) { FocusRequester() }
     val nextFocus = remember(source, nextEpisode) { FocusRequester() }
     val nextCloseFocus = remember(source, nextEpisode) { FocusRequester() }
     val playerFocus = remember(source) { FocusRequester() }
     val playFocus = remember(source) { FocusRequester() }
-    val seekFocus = remember(source) { FocusRequester() }
-    val episodeFocus = remember(source) { FocusRequester() }
+    val panelFocus = remember(source) { FocusRequester() }
     val trackSelector = remember(source, audioSource) {
         DefaultTrackSelector(context).apply {
             // Xtream MKV files can list Russian/Ukrainian before English. Media3
@@ -3014,6 +2998,12 @@ internal fun PlayerScreen(
                         isPlaying = playing
                         if (playing) playbackStarted = true
                     }
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        buffering = playbackState == Player.STATE_BUFFERING
+                    }
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        wantsToPlay = playWhenReady
+                    }
                 })
                 val tracks = subtitles.map { item ->
                     MediaItem.SubtitleConfiguration.Builder(Uri.parse(item.url))
@@ -3074,11 +3064,7 @@ internal fun PlayerScreen(
     LaunchedEffect(inPip) {
         if (inPip) {
             chromeVisible = false
-            qualityMenuOpen = false
-            subtitleMenuOpen = false
-            sourceMenuOpen = false
-            episodeMenuOpen = false
-            settingsMenuOpen = false
+            panel = null
         }
     }
 
@@ -3101,7 +3087,7 @@ internal fun PlayerScreen(
             selectedQualityLabel = "Auto"
         }
         trackSelector.parameters = parameters.build()
-        qualityMenuOpen = false
+        panel = null
     }
 
     fun applySubtitle(language: String?) {
@@ -3111,7 +3097,7 @@ internal fun PlayerScreen(
             .build()
         trackSelector.parameters = parameters
         selectedSubtitle = language
-        subtitleMenuOpen = false
+        panel = null
     }
 
     fun seekToPosition(positionMs: Long) {
@@ -3149,28 +3135,13 @@ internal fun PlayerScreen(
 
     LaunchedEffect(source) {
         delay(700)
-        if (chromeVisible) playFocus.requestFocus()
+        if (chromeVisible) runCatching { playFocus.requestFocus() }
     }
 
-    LaunchedEffect(chromeVisible) {
-        if (chromeVisible) {
-            delay(80)
-            playFocus.requestFocus()
-        }
-    }
-
-    LaunchedEffect(episodeMenuOpen) {
-        if (episodeMenuOpen && episodeList.isNotEmpty()) {
-            delay(80)
-            episodeFocus.requestFocus()
-        }
-    }
-
-    LaunchedEffect(qualityMenuOpen) {
+    LaunchedEffect(chromeVisible, panel) {
+        if (!chromeVisible) return@LaunchedEffect
         delay(80)
-        runCatching {
-            if (qualityMenuOpen) qualityOptionFocus.requestFocus() else qualityFocus.requestFocus()
-        }
+        runCatching { if (panel != null) panelFocus.requestFocus() else playFocus.requestFocus() }
     }
 
     LaunchedEffect(player, chromeVisible) {
@@ -3195,8 +3166,8 @@ internal fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(interactionTick, chromeVisible, qualityMenuOpen, subtitleMenuOpen, sourceMenuOpen, episodeMenuOpen, settingsMenuOpen) {
-        if (chromeVisible && !qualityMenuOpen && !subtitleMenuOpen && !sourceMenuOpen && !episodeMenuOpen && !settingsMenuOpen) {
+    LaunchedEffect(interactionTick, chromeVisible, panel) {
+        if (chromeVisible && panel == null) {
             delay(5_000)
             chromeVisible = false
         }
@@ -3227,7 +3198,7 @@ internal fun PlayerScreen(
     DisposableEffect(player, nextEpisode) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED && nextEpisode != null && !nextPromptDismissed && !nextStarted) {
+                if (playbackState == Player.STATE_ENDED && nextEpisode != null && autoNextEnabled && !nextPromptDismissed && !nextStarted) {
                     nextStarted = true
                     onPlayNext(nextEpisode)
                 }
@@ -3249,19 +3220,16 @@ internal fun PlayerScreen(
                 nextPromptDismissed = true
                 nextPromptVisible = false
             }
-            qualityMenuOpen -> qualityMenuOpen = false
-            subtitleMenuOpen -> subtitleMenuOpen = false
-            sourceMenuOpen -> sourceMenuOpen = false
-            episodeMenuOpen -> episodeMenuOpen = false
-            settingsMenuOpen -> settingsMenuOpen = false
+            panel != null -> panel = null
             else -> onBack()
         }
     }
 
-    fun keepControlsVisible(modifier: Modifier = Modifier): Modifier = modifier.onFocusChanged {
-        if (it.isFocused) {
-            chromeVisible = true
-            interactionTick++
+    fun playNext() {
+        // One hand-off only: a second tap while the next episode loads must not skip two.
+        if (nextEpisode != null && !nextStarted) {
+            nextStarted = true
+            onPlayNext(nextEpisode)
         }
     }
 
@@ -3313,303 +3281,151 @@ internal fun PlayerScreen(
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 setEnableComposeSurfaceSyncWorkaround(true)
                 setKeepContentOnPlayerReset(true)
-                setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                // The controls draw their own spinner, around the play button.
+                setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                 useController = false
-                resizeMode = mobilePlayerResizeMode(maxFullscreen)
+                resizeMode = mobilePlayerResizeMode(fillScreen, portrait)
             } },
             update = { view ->
                 if (view.player !== player) view.player = player
-                view.resizeMode = mobilePlayerResizeMode(maxFullscreen)
+                view.resizeMode = mobilePlayerResizeMode(fillScreen, portrait)
             },
             modifier = Modifier.fillMaxSize(),
         )
+        val preparing = shouldShowPreparingVideo(
+            source,
+            hasStartedPlayback = playbackStarted,
+            failed = playerError != null,
+            waitedMs = if (preparingWaitPassed) PREPARING_VIDEO_DELAY_MS else 0L,
+        )
         androidx.compose.animation.AnimatedVisibility(
-            visible = shouldShowPreparingVideo(
-                source,
-                hasStartedPlayback = playbackStarted,
-                failed = playerError != null,
-                waitedMs = if (preparingWaitPassed) PREPARING_VIDEO_DELAY_MS else 0L,
-            ),
+            visible = preparing,
             modifier = Modifier.fillMaxSize(),
             enter = androidx.compose.animation.EnterTransition.None,
             exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(300)),
         ) {
             PreparingStreamOverlay(Modifier.fillMaxSize())
         }
-        if (!chromeVisible && !inPip) {
-            // PlayerView owns the video surface and otherwise consumes taps before
-            // Compose can reveal the controls. A transparent touch target restores
-            // the mobile tap-to-show behavior without replacing native playback.
+        val showSpinner = buffering && !preparing && playerError == null
+        if (!inPip) {
+            // PlayerView owns the video surface and otherwise consumes taps before Compose
+            // sees them. This layer, under the controls, shows and hides them.
             Box(
                 Modifier
                     .matchParentSize()
                     .pointerInput(Unit) {
                         detectTapGestures {
-                            chromeVisible = true
+                            chromeVisible = !chromeVisible
                             interactionTick++
                         }
                     },
             )
+            if (!chromeVisible && showSpinner) {
+                CircularProgressIndicator(Modifier.align(Alignment.Center).size(56.dp), color = Purple)
+            }
         }
         if (chromeVisible) {
-            Box(
-                Modifier.fillMaxSize().background(
-                    Brush.verticalGradient(
-                        0.0f to Color.Black.copy(alpha = 0.72f),
-                        0.42f to Color.Transparent,
-                        0.70f to Color.Transparent,
-                        1.0f to Color.Black.copy(alpha = 0.90f),
-                    ),
-                ),
-            )
-            Row(
-                Modifier.align(Alignment.TopStart).fillMaxWidth().padding(start = 24.dp, top = 20.dp, end = 28.dp),
-                verticalAlignment = Alignment.Top,
-            ) {
-                TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                    Text("←", color = Color.White, fontSize = 26.sp)
-                }
-                Column(Modifier.padding(start = 12.dp).weight(1f)) {
-                    Text("NOW PLAYING", color = Purple, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-                    Text(title, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        if (season != null && episode != null) "S${season}E${episode} · Streammore" else "Streammore",
-                        color = Muted,
-                        fontSize = 13.sp,
-                    )
-                }
-            }
-
-            Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 28.dp, vertical = 22.dp),
-            ) {
-                if (skipLabel != null && skipTargetMs != null) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TvButton(onClick = { player.seekTo(skipTargetMs!!); skipLabel = null }) {
-                            Text(skipLabel!!, color = TextPrimary, fontSize = 14.sp)
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-                liveProgramTitle?.takeIf { it.isNotBlank() }?.let {
-                    Text("ON NOW · $it", color = Purple, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.height(4.dp))
-                }
-                liveNextProgramTitle?.takeIf { it.isNotBlank() }?.let { next ->
-                    val scheduled = liveNextProgramStartMs?.let(::formatLiveProgrammeTime)
-                    Text(
-                        "UP NEXT · $next${scheduled?.let { " · $it" } ?: ""}",
-                        color = Muted,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                }
-                if (playbackDuration > 0L) {
-                    Slider(
-                        value = (playbackPosition.toFloat() / playbackDuration.toFloat()).coerceIn(0f, 1f),
-                        onValueChange = { fraction ->
-                            seekToPosition((fraction * playbackDuration).toLong())
-                        },
-                        colors = SliderDefaults.colors(
-                            thumbColor = Purple,
-                            activeTrackColor = Purple,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.28f),
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(24.dp)
-                            .focusRequester(seekFocus)
-                            .focusable()
-                            .onPreviewKeyEvent { event ->
-                                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                                when (event.key) {
-                                    Key.DirectionLeft -> { seekBy(-10_000L); true }
-                                    Key.DirectionRight -> { seekBy(10_000L); true }
-                                    else -> false
-                                }
-                            }
-                            .focusProperties { down = playFocus }
-                            .onFocusChanged { if (it.isFocused) { chromeVisible = true; interactionTick++ } },
-                    )
-                }
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    TextButton(
-                        onClick = { player.playWhenReady = !player.isPlaying },
-                        modifier = Modifier
-                            .focusRequester(playFocus)
-                            .focusProperties { up = seekFocus }
-                            .onFocusChanged { if (it.isFocused) { chromeVisible = true; interactionTick++ } },
-                    ) {
-                        Text(if (isPlaying) "Ⅱ" else "▶", color = Color.White, fontSize = 25.sp)
-                    }
-                    TextButton(onClick = { player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)) }, modifier = keepControlsVisible()) {
-                        Text("↶10", color = Color.White, fontSize = 15.sp)
-                    }
-                    TextButton(onClick = { player.seekTo((player.currentPosition + 10_000L).coerceAtMost(player.duration.coerceAtLeast(0L))) }, modifier = keepControlsVisible()) {
-                        Text("10↷", color = Color.White, fontSize = 15.sp)
-                    }
-                    if (nextEpisode != null) {
-                        NextEpisodeButton(
-                            onClick = {
-                                // One hand-off only: a second tap while the next episode
-                                // loads must not skip two.
-                                if (!nextStarted) {
-                                    nextStarted = true
-                                    onPlayNext(nextEpisode)
-                                }
-                            },
-                            modifier = keepControlsVisible(),
-                        )
-                    }
-                    Text(
-                        "${formatPlayerTime(playbackPosition)} / ${formatPlayerTime(playbackDuration)}",
-                        color = Color(0xFFE0DCE6),
-                        fontSize = 13.sp,
-                    )
-                    Spacer(Modifier.width(8.dp))
+            PlayerControls(
+                title = title,
+                subtitle = if (season != null && episode != null) "Season $season · Episode $episode" else "",
+                playing = wantsToPlay,
+                buffering = showSpinner,
+                positionMs = playbackPosition,
+                durationMs = playbackDuration,
+                hasNext = nextEpisode != null,
+                actions = buildList {
+                    fun open(target: PlayerPanel) { panel = target; interactionTick++ }
                     if (subtitles.isNotEmpty()) {
-                        TextButton(onClick = {
-                            subtitleMenuOpen = !subtitleMenuOpen
-                            qualityMenuOpen = false
-                            sourceMenuOpen = false
-                            episodeMenuOpen = false
-                        }, modifier = keepControlsVisible()) { Text("CC${selectedSubtitle?.let { " $it" } ?: ""}", color = Color.White, fontSize = 13.sp) }
+                        add(PlayerAction("Subtitles", R.drawable.ic_player_subtitles, active = selectedSubtitle != null) { open(PlayerPanel.Subtitles) })
                     }
-                    if (sources.size > 1) {
-                        TextButton(onClick = {
-                            sourceMenuOpen = !sourceMenuOpen
-                            qualityMenuOpen = false
-                            subtitleMenuOpen = false
-                            episodeMenuOpen = false
-                        }, modifier = keepControlsVisible()) { Text("☰ Sources", color = Color.White, fontSize = 13.sp) }
+                    add(PlayerAction("Quality", R.drawable.ic_player_quality, active = selectedQualityLabel != "Auto") { open(PlayerPanel.Quality) })
+                    if (sources.size > 1) add(PlayerAction("Sources", R.drawable.ic_player_sources) { open(PlayerPanel.Sources) })
+                    if (season != null && episodeList.isNotEmpty()) {
+                        add(PlayerAction("Episodes", R.drawable.ic_player_episodes) { open(PlayerPanel.Episodes) })
                     }
-                    if (episodeList.isNotEmpty()) {
-                        TextButton(onClick = {
-                            episodeMenuOpen = !episodeMenuOpen
-                            qualityMenuOpen = false
-                            subtitleMenuOpen = false
-                            sourceMenuOpen = false
-                        }, modifier = keepControlsVisible()) { Text("▣ Episodes", color = Color.White, fontSize = 13.sp) }
-                    }
-                    if (season != null && episode != null) {
-                        TextButton(onClick = { }) { Text("S${season}E${episode}", color = Muted, fontSize = 13.sp) }
-                    }
-                    TvButton(
-                        onClick = { qualityMenuOpen = !qualityMenuOpen },
-                        modifier = keepControlsVisible(Modifier.focusRequester(qualityFocus)),
-                    ) { Text("▦ $selectedQualityLabel", color = TextPrimary, fontSize = 13.sp) }
-                    TvButton(onClick = { settingsMenuOpen = !settingsMenuOpen }, modifier = keepControlsVisible()) {
-                        Text("⚙", color = TextPrimary, fontSize = 14.sp)
-                    }
-                    TvButton(
-                        onClick = {
-                            maxFullscreen = !maxFullscreen
-                            chromeVisible = true
+                    if (nextEpisode != null) add(PlayerAction("Settings", R.drawable.ic_player_settings) { open(PlayerPanel.Settings) })
+                    if (!portrait) {
+                        add(PlayerAction(mobileFillLabel(fillScreen), R.drawable.ic_player_fill, active = fillScreen) {
+                            fillScreen = !fillScreen
                             interactionTick++
-                        },
-                        modifier = keepControlsVisible(),
-                    ) {
-                        Text("⛶ ${mobileFullscreenLabel(maxFullscreen)}", color = TextPrimary, fontSize = 13.sp)
+                        })
                     }
-                }
-            }
-            if (qualityMenuOpen) {
-                Surface(
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = 92.dp).widthIn(min = 180.dp),
-                    color = Panel.copy(alpha = 0.98f),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, BorderIdle),
+                },
+                onBack = onBack,
+                onPlayPause = {
+                    if (player.playbackState == Player.STATE_ENDED) {
+                        player.seekTo(0L)
+                        player.playWhenReady = true
+                    } else {
+                        player.playWhenReady = !player.playWhenReady
+                    }
+                    interactionTick++
+                },
+                onSeekBy = ::seekBy,
+                onSeekTo = ::seekToPosition,
+                onNext = ::playNext,
+                onInteraction = { interactionTick++ },
+                skipLabel = skipLabel?.takeIf { skipTargetMs != null },
+                onSkip = { skipTargetMs?.let { player.seekTo(it) }; skipLabel = null },
+                liveNow = liveProgramTitle?.takeIf { it.isNotBlank() }?.let { "ON NOW · $it" },
+                liveNext = liveNextProgramTitle?.takeIf { it.isNotBlank() }?.let { next ->
+                    "UP NEXT · $next${liveNextProgramStartMs?.let { " · ${formatLiveProgrammeTime(it)}" } ?: ""}"
+                },
+                playFocus = playFocus,
+            )
+            panel?.let { open ->
+                PlayerPanelSheet(
+                    title = open.title,
+                    onClose = { panel = null; interactionTick++ },
+                    startIndex = when (open) {
+                        PlayerPanel.Sources -> sources.indexOfFirst { it.tvUrl() == source }
+                        PlayerPanel.Episodes -> episodeList.indexOfFirst { it.number == episode }
+                        else -> 0
+                    },
+                    closeFocus = panelFocus,
                 ) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("VIDEO QUALITY", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        TvButton(
-                            onClick = { applyQuality(null) },
-                            selected = selectedQualityLabel == "Auto",
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(qualityOptionFocus)
-                                .focusProperties { up = qualityFocus },
-                        ) {
-                            Text("Auto", color = TextPrimary, fontSize = 14.sp)
-                        }
-                        if (availableQualities.isEmpty()) {
-                            Text("Waiting for stream renditions…", color = Muted, fontSize = 12.sp)
-                        } else {
-                            availableQualities.forEachIndexed { index, quality ->
-                                TvButton(
-                                    onClick = { applyQuality(quality) },
-                                    selected = quality.label == selectedQualityLabel,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .focusProperties { if (index == availableQualities.lastIndex) down = qualityFocus },
-                                ) {
-                                    Text(quality.label, color = TextPrimary, fontSize = 14.sp)
-                                }
+                    when (open) {
+                        PlayerPanel.Subtitles -> {
+                            item { PlayerPanelOption("Off", selectedSubtitle == null) { applySubtitle(null) } }
+                            items(subtitles) { track ->
+                                PlayerPanelOption(track.label, selectedSubtitle == track.language) { applySubtitle(track.language) }
                             }
                         }
-                    }
-                }
-            }
-            if (settingsMenuOpen) {
-                Surface(Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = 92.dp).widthIn(min = 240.dp), color = Panel.copy(alpha = 0.98f), shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, BorderIdle)) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("PLAYER SETTINGS", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        TvButton(onClick = { autoNextEnabled = !autoNextEnabled }, selected = autoNextEnabled, modifier = Modifier.fillMaxWidth()) {
-                            Text("Auto-play next episode: ${if (autoNextEnabled) "On" else "Off"}", color = TextPrimary, fontSize = 14.sp)
-                        }
-                        Text("Quality and subtitles are available in the player bar.", color = Muted, fontSize = 12.sp)
-                    }
-                }
-            }
-            if (subtitleMenuOpen) {
-                Surface(Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = 92.dp).widthIn(min = 230.dp), color = Panel.copy(alpha = 0.98f), shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, BorderIdle)) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("SUBTITLES", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        TvButton(onClick = { applySubtitle(null) }, selected = selectedSubtitle == null, modifier = Modifier.fillMaxWidth()) { Text("Off", color = TextPrimary, fontSize = 14.sp) }
-                        subtitles.forEach { track ->
-                            TvButton(onClick = { applySubtitle(track.language) }, selected = selectedSubtitle == track.language, modifier = Modifier.fillMaxWidth()) { Text(track.label, color = TextPrimary, fontSize = 14.sp) }
-                        }
-                    }
-                }
-            }
-            if (sourceMenuOpen) {
-                Surface(Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = 92.dp).widthIn(min = 280.dp), color = Panel.copy(alpha = 0.98f), shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, BorderIdle)) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("SOURCES", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        sources.forEachIndexed { index, sourceItem ->
-                            TvButton(onClick = { onSelectSource(sourceItem, player.currentPosition); sourceMenuOpen = false }, selected = sourceItem.url == source, modifier = Modifier.fillMaxWidth()) {
-                                Text("${sourceItem.quality.ifBlank { "Source ${index + 1}" }} · ${sourceItem.name}", color = TextPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        PlayerPanel.Quality -> {
+                            item { PlayerPanelOption("Auto", selectedQualityLabel == "Auto") { applyQuality(null) } }
+                            items(availableQualities) { quality ->
+                                PlayerPanelOption(quality.label, quality.label == selectedQualityLabel) { applyQuality(quality) }
                             }
                         }
-                    }
-                }
-            }
-            if (episodeMenuOpen) {
-                Surface(Modifier.align(Alignment.BottomEnd).padding(end = 28.dp, bottom = 92.dp).widthIn(min = 330.dp), color = Panel.copy(alpha = 0.98f), shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, BorderIdle)) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text("EPISODES", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                            items(episodeList) { item ->
-                                TvButton(
-                                    onClick = { onSelectEpisode(item); episodeMenuOpen = false },
-                                    selected = item.number == episode,
-                                    modifier = keepControlsVisible(Modifier.then(if (item.number == episodeList.firstOrNull()?.number) Modifier.focusRequester(episodeFocus) else Modifier)).fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        "${item.number}. ${item.name}${item.airDate?.let { " · ${formatReleaseDate(it) ?: it}" } ?: ""}${if (item.watched) " · WATCHED" else if (item.progress > 0) " · ${(item.progress * 100).toInt()}%" else ""}",
-                                        color = TextPrimary,
-                                        fontSize = 14.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                        PlayerPanel.Sources -> itemsIndexed(sources) { index, item ->
+                            PlayerPanelOption(
+                                item.name.ifBlank { "Source ${index + 1}" },
+                                item.tvUrl() == source,
+                                detail = item.quality.takeIf { it.isNotBlank() },
+                            ) {
+                                panel = null
+                                onSelectSource(item, player.currentPosition)
                             }
+                        }
+                        PlayerPanel.Episodes -> items(episodeList) { item ->
+                            PlayerPanelOption(
+                                "${item.number}. ${item.name}",
+                                item.number == episode,
+                                detail = listOfNotNull(
+                                    item.airDate?.let { formatReleaseDate(it) ?: it },
+                                    if (item.watched) "Watched" else if (item.progress > 0) "${(item.progress * 100).toInt()}% watched" else null,
+                                ).joinToString(" · ").takeIf { it.isNotEmpty() },
+                            ) {
+                                panel = null
+                                onSelectEpisode(item)
+                            }
+                        }
+                        PlayerPanel.Settings -> item {
+                            PlayerPanelOption(
+                                "Autoplay next episode",
+                                autoNextEnabled,
+                                detail = if (autoNextEnabled) "On" else "Off",
+                            ) { autoNextEnabled = !autoNextEnabled }
                         }
                     }
                 }
@@ -3618,23 +3434,23 @@ internal fun PlayerScreen(
 
         if (nextPromptVisible && nextEpisode != null && !nextPromptDismissed && !inPip) {
             Surface(
-                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 34.dp, bottom = 42.dp).widthIn(max = 360.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .safeDrawingPadding()
+                    // Above the seek bar and actions while they are showing.
+                    .padding(start = 16.dp, end = 16.dp, bottom = if (chromeVisible) 112.dp else 16.dp)
+                    .widthIn(max = 340.dp),
                 color = Color(0xF21A1425),
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, BorderIdle),
             ) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("UP NEXT", color = Purple, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
                     Text("${nextEpisode.season}x${nextEpisode.episode}  ${nextEpisode.title}", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text("Playing next in ${countdownSeconds.coerceAtLeast(0)}…", color = Muted, fontSize = 14.sp)
+                    Text(if (autoNextEnabled) "Playing next in ${countdownSeconds.coerceAtLeast(0)}…" else "Autoplay is off", color = Muted, fontSize = 14.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TvButton(
-                            onClick = {
-                                if (!nextStarted) {
-                                    nextStarted = true
-                                    onPlayNext(nextEpisode)
-                                }
-                            },
+                            onClick = ::playNext,
                             primary = true,
                             modifier = Modifier
                                 .focusRequester(nextFocus)
@@ -3659,7 +3475,7 @@ internal fun PlayerScreen(
                 }
             }
         }
-        playerError?.let { ErrorBanner(it, Modifier.align(Alignment.BottomCenter)) }
+        playerError?.let { ErrorBanner(it, Modifier.align(Alignment.BottomCenter).safeDrawingPadding()) }
     }
 }
 

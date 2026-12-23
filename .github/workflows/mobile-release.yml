@@ -98,8 +98,11 @@ jobs:
           body: |
             Streammore Mobile v${{ env.TAG_VERSION }}
 
-            - Add profiles on the phone: "Who's watching?" now has an "Add profile" tile, with a name, an avatar and a Kids switch.
-            - Profiles wrap onto rows instead of scrolling sideways, so all of them are easy to find.
+            - New player controls that fit every phone, in portrait and landscape: nothing is cut off or hidden to the side any more.
+            - The whole picture shows by default. In landscape, Fill zooms it to the full screen.
+            - Subtitles, quality, sources and episodes open in a list that scrolls. Tap outside it to close.
+            - Tap the video to show or hide the controls, and the video now runs under the notch.
+            - Fixed: with autoplay turned off, the next episode no longer starts by itself.
 
             SHA-256: `${{ env.SHA256 }}`
           files: ${{ env.ASSET_PATH }}

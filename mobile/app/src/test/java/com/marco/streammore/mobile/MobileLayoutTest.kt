@@ -33,15 +33,14 @@ class MobileLayoutTest {
     }
 
     @Test
-    fun fullscreenControlHasAnActionableToggleLabel() {
-        assertEquals("Fullscreen", mobileFullscreenLabel(false))
-        assertEquals("Exit fullscreen", mobileFullscreenLabel(true))
+    fun theVideoFitsUnlessTheViewerFillsALandscapeScreen() {
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, mobilePlayerResizeMode(fill = false, portrait = false))
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_ZOOM, mobilePlayerResizeMode(fill = true, portrait = false))
+        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, mobilePlayerResizeMode(fill = true, portrait = true))
+        assertEquals("Fill", mobileFillLabel(false))
+        assertEquals("Fit", mobileFillLabel(true))
     }
-    @Test
-    fun fullscreenUsesZoomToFillThePhoneDisplay() {
-        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_ZOOM, mobilePlayerResizeMode(true))
-        assertEquals(AspectRatioFrameLayout.RESIZE_MODE_FIT, mobilePlayerResizeMode(false))
-    }
+
     @Test
     fun systemBarsAreSafeForScreensAndImmersiveForPlayback() {
         assertEquals(MobileSystemBarsMode.Safe, mobileSystemBarsMode(TvScreen.Home))

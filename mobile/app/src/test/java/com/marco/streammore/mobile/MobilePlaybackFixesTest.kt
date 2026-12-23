@@ -94,7 +94,13 @@ class MobilePlaybackFixesTest {
     @Test
     fun nextEpisodeButtonClicks() {
         var clicks = 0
-        compose.setContent { NextEpisodeButton(onClick = { clicks++ }) }
+        compose.setContent {
+            PlayerControls(
+                title = "The Bear", subtitle = "", playing = true, buffering = false, positionMs = 0, durationMs = 0,
+                hasNext = true, actions = emptyList(),
+                onBack = {}, onPlayPause = {}, onSeekBy = {}, onSeekTo = {}, onNext = { clicks++ },
+            )
+        }
         compose.onNodeWithContentDescription("Next episode").performClick()
         assertEquals(1, clicks)
     }
