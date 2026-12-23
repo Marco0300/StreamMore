@@ -364,6 +364,8 @@ internal sealed interface TvScreen {
     data class Browse(val mediaType: String) : TvScreen
     data object Search : TvScreen
     data object NewHot : TvScreen
+    /** A menu action, not a screen: picks a title and plays it. */
+    data object Surprise : TvScreen
         data object Upcoming : TvScreen
         data object MyList : TvScreen
 
@@ -415,6 +417,7 @@ private fun routeStateKey(screen: TvScreen): String = when (screen) {
     is TvScreen.Browse -> "browse:${screen.mediaType}"
     TvScreen.Search -> "search"
     TvScreen.NewHot -> "new-hot"
+    TvScreen.Surprise -> "surprise"
         TvScreen.Upcoming -> "upcoming"
         TvScreen.MyList -> "my-list"
 
@@ -428,18 +431,35 @@ private fun routeStateKey(screen: TvScreen): String = when (screen) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { StreammoreTvApp() }
+        // A recreated activity gets its old intent again; that title was already started.
+        if (savedInstanceState == null) resumeLink = resumeLinkFrom(intent)
+        setContent { StreammoreTvApp(resumeLink, onResumeLinkUsed = { resumeLink = null }) }
     }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        resumeLinkFrom(intent)?.let { resumeLink = it }
+    }
+
+    private var resumeLink by mutableStateOf<ResumeLink?>(null)
+
+    private fun resumeLinkFrom(intent: android.content.Intent?): ResumeLink? = intent
+        ?.takeIf { it.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 }
+        ?.data.toResumeLink()
 }
 
 @Composable
-internal fun StreammoreTvApp() {
+internal fun StreammoreTvApp(resumeLink: ResumeLink? = null, onResumeLinkUsed: () -> Unit = {}) {
     val context = LocalContext.current
     val api = remember(context) { StreammoreApi(context.applicationContext) }
     val scope = rememberCoroutineScope()
     val playbackPrefs = remember(context) { PlaybackPrefsStore(context.applicationContext) }
     val hints = remember(context) { HintStore(context.applicationContext) }
     val recaches = remember(context) { RecacheTracker(context.applicationContext) }
+    val recentStore = remember(context) { RecentSearchStore(context.applicationContext) }
+    val reminderStore = remember(context) { ReminderStore(context.applicationContext) }
+    val watchNext = remember(context) { WatchNextRow(context.applicationContext) }
     // Follows every running recache, including ones started before the app was closed.
     LaunchedEffect(recaches) {
         while (true) {
@@ -505,6 +525,16 @@ internal fun StreammoreTvApp() {
     // of always dumping the user back onto Home.
     var playerReturn by remember { mutableStateOf<TvScreen?>(null) }
     var detailReturn by remember { mutableStateOf<TvScreen?>(null) }
+    // The profile whose Home has finished loading; null while another one loads.
+    var homeLoadedFor by remember { mutableStateOf<String?>(null) }
+    // The whole Continue Watching list. The rows state cannot be used for this, because
+    // New & Hot replaces it.
+    var continueCards by remember { mutableStateOf<List<MediaCard>>(emptyList()) }
+    var recentSearches by remember { mutableStateOf<List<String>>(emptyList()) }
+    var reminders by remember { mutableStateOf<List<Reminder>>(emptyList()) }
+    var releasedReminders by remember { mutableStateOf<List<Reminder>>(emptyList()) }
+    // Episodes that started by themselves since a button was last pressed.
+    var unattendedEpisodes by remember { mutableStateOf(0) }
     val routeStateHolder = rememberSaveableStateHolder()
 
     LaunchedEffect(error) {
@@ -532,6 +562,27 @@ internal fun StreammoreTvApp() {
                 runCatching { api.clearWatching(profile, playbackId) }
             }
         }
+    }
+
+    // The TV's home screen follows Continue Watching: shortly after a change, and at once
+    // when the app is left, which is when the viewer is about to see it.
+    LaunchedEffect(homeLoadedFor, continueCards, screen is TvScreen.Player) {
+        val id = homeLoadedFor ?: return@LaunchedEffect
+        if (screen is TvScreen.Player) return@LaunchedEffect
+        delay(1_500)
+        watchNext.sync(id, continueCards)
+    }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            val id = homeLoadedFor
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP && id != null) {
+                val cards = continueCards
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { watchNext.sync(id, cards) }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     fun loadProfiles() = scope.launch {
@@ -581,8 +632,55 @@ internal fun StreammoreTvApp() {
             sourceSaving = false
         }
     }
+    fun saveReminders(id: String, updated: List<Reminder>) {
+        reminderStore.set(id, updated)
+        if (profileId == id) reminders = updated
+    }
+    /** Looks up reminders whose date has come. A date that moved is stored; a title that is out is announced. */
+    fun checkReminders(id: String) = scope.launch {
+        remindersToCheck(reminders).forEach { reminder ->
+            val date = runCatching { api.detail(reminder.mediaType, reminder.tmdbId, id) }.getOrNull()?.releaseDate
+                ?: return@forEach
+            if (profileId != id) return@launch
+            if (isNotYetReleased(date)) {
+                saveReminders(id, reminders.map { if (it.key == reminder.key) it.copy(releaseDate = date) else it })
+            } else if (releasedReminders.none { it.key == reminder.key }) {
+                releasedReminders = releasedReminders + reminder.copy(releaseDate = date)
+            }
+        }
+    }
+    /** Turns a reminder on or off. The TV's copy changes only once the server has agreed. */
+    fun toggleReminder(title: TitleDetail) = scope.launch {
+        val id = profileId ?: return@launch
+        val reminder = Reminder(title.mediaType, title.tmdbId, title.title, title.releaseDate)
+        val wanted = reminders.none { it.key == reminder.key }
+        runCatching { api.setReminder(id, title.mediaType, title.tmdbId, wanted) }
+            .onSuccess {
+                val others = reminderStore.get(id).filterNot { it.key == reminder.key }
+                saveReminders(id, if (wanted) others + reminder else others)
+            }
+            .onFailure { error = it.message ?: "Couldn't change the reminder. Try again." }
+    }
+    /** An announced reminder has done its job, on this TV and on the server. */
+    fun finishReminder(reminder: Reminder) {
+        val id = profileId ?: return
+        releasedReminders = releasedReminders.filterNot { it.key == reminder.key }
+        saveReminders(id, reminders.filterNot { it.key == reminder.key })
+        scope.launch { runCatching { api.setReminder(id, reminder.mediaType, reminder.tmdbId, false) } }
+    }
+    fun saveSearch(term: String) {
+        val id = profileId ?: return
+        recentSearches = withRecentSearch(recentSearches, term).also { recentStore.set(id, it) }
+    }
     fun loadHome(id: String) = scope.launch {
         error = null
+        if (homeLoadedFor != id) {
+            homeLoadedFor = null
+            continueCards = emptyList()
+            releasedReminders = emptyList()
+            reminders = reminderStore.get(id)
+            recentSearches = recentStore.get(id)
+        }
         profileId = id; loading = true
         runCatching { api.home(id) }
             .onSuccess { data ->
@@ -592,6 +690,9 @@ internal fun StreammoreTvApp() {
                 // Home goes up first; the list state and missing card artwork fill in after.
                 screen = TvScreen.Home
                 loading = false
+                continueCards = data.rows.firstOrNull { it.id == "continue" }?.items.orEmpty()
+                homeLoadedFor = id
+                checkReminders(id)
                 scope.launch {
                     runCatching { api.myList(id) }.onSuccess { list ->
                         myListKeys = list.map { "${it.mediaType}:${it.tmdbId}" }.toSet()
@@ -606,16 +707,16 @@ internal fun StreammoreTvApp() {
                                 async { card to runCatching { api.detail(card.mediaType, card.tmdbId, id) }.getOrNull() }
                             }.awaitAll().toMap()
                         }
-                        rows = rows.map { row ->
-                            if (row.id != "continue") row else row.copy(items = row.items.map { card ->
-                                val detailCard = hydrated[card]
-                                if (detailCard == null) card else card.copy(
-                                    poster = card.poster ?: detailCard.poster,
-                                    backdrop = card.backdrop ?: detailCard.backdrop,
-                                    year = card.year ?: detailCard.year,
-                                )
-                            })
+                        fun withArtwork(card: MediaCard): MediaCard {
+                            val detailCard = hydrated[card] ?: return card
+                            return card.copy(
+                                poster = card.poster ?: detailCard.poster,
+                                backdrop = card.backdrop ?: detailCard.backdrop,
+                                year = card.year ?: detailCard.year,
+                            )
                         }
+                        rows = rows.map { row -> if (row.id != "continue") row else row.copy(items = row.items.map(::withArtwork)) }
+                        if (homeLoadedFor == id) continueCards = continueCards.map(::withArtwork)
                     }
                 }
                 Log.d(
@@ -834,6 +935,109 @@ internal fun StreammoreTvApp() {
         loading = false
     }
 
+    /** Plays a title from where this profile left off: what its Play button does. */
+    fun playFromDetail(active: TitleDetail) {
+        if (active.mediaType == "tv") {
+            val resumeSeason = active.resumeSeason ?: 1
+            val resumeEpisode = active.resumeEpisode ?: 1
+            val completedTarget = if (active.progress >= 0.95 && !active.resumeNext) {
+                nextEpisodeAfter(episodes, resumeSeason, resumeEpisode, active.seasons)
+            } else {
+                null
+            }
+            if (completedTarget != null) {
+                scope.launch {
+                    val targetEpisodes = profileId?.let { id ->
+                        runCatching { api.season(active.tmdbId, completedTarget.season, id) }.getOrDefault(emptyList())
+                    } ?: emptyList()
+                    if (targetEpisodes.isNotEmpty()) episodes = targetEpisodes
+                    val targetEpisode = targetEpisodes.firstOrNull { it.number == completedTarget.episode }
+                    play(
+                        "tv",
+                        active.tmdbId,
+                        active.title,
+                        completedTarget.season,
+                        completedTarget.episode,
+                        nextEpisodeAfter(targetEpisodes, completedTarget.season, completedTarget.episode, active.seasons),
+                        targetEpisode?.positionMs,
+                        active.introEndSeconds,
+                        active.recapEndSeconds,
+                        poster = active.poster,
+                        backdrop = active.backdrop,
+                        year = active.year,
+                    )
+                }
+            } else {
+                play(
+                    "tv",
+                    active.tmdbId,
+                    active.title,
+                    resumeSeason,
+                    resumeEpisode,
+                    nextEpisodeAfter(episodes, resumeSeason, resumeEpisode, active.seasons),
+                    active.resumePositionMs,
+                    active.introEndSeconds,
+                    active.recapEndSeconds,
+                    poster = active.poster,
+                    backdrop = active.backdrop,
+                    year = active.year,
+                )
+            }
+        } else {
+            play("movie", active.tmdbId, active.title, initialPositionMs = active.resumePositionMs, introEndSeconds = active.introEndSeconds, recapEndSeconds = active.recapEndSeconds, poster = active.poster, backdrop = active.backdrop, year = active.year)
+        }
+    }
+    /** Opens the title's page and starts it, so Back from the player lands on that page. */
+    fun openAndPlay(card: MediaCard) = scope.launch {
+        // Reached from the TV's home screen, the app may still be in the middle of something else.
+        if (screen is TvScreen.Player) screen = playerReturn ?: TvScreen.Home
+        openDetail(card).join()
+        val loaded = detail?.takeIf { it.mediaType == card.mediaType && it.tmdbId == card.tmdbId } ?: return@launch
+        if (screen == TvScreen.Detail(card.mediaType, card.tmdbId) && !isNotYetReleased(loaded.releaseDate)) playFromDetail(loaded)
+    }
+    fun surpriseMe() = scope.launch {
+        val id = profileId ?: return@launch
+        if (loading) return@launch
+        error = null
+        loading = true
+        var pick: MediaCard? = null
+        var failure: Throwable? = null
+        // My List can hold titles that are not out yet, so a few picks may be needed.
+        repeat(4) {
+            if (pick != null || failure != null) return@repeat
+            runCatching { api.random(id) }
+                .onSuccess { card -> pick = card.takeUnless { isNotYetReleasedYear(it.year) } }
+                .onFailure { failure = it }
+        }
+        loading = false
+        val chosen = pick
+        when {
+            chosen != null -> openAndPlay(chosen)
+            (failure as? ApiException)?.status == 404 || failure == null -> error = "Nothing to pick from yet. Add something to My List first."
+            else -> error = failure?.message ?: "Couldn't pick something. Try again."
+        }
+    }
+
+    // A tile on the TV's home screen was opened. It waits for sign-in, then for that
+    // profile's Home, asking for the PIN where the profile picker would.
+    LaunchedEffect(resumeLink, profiles, homeLoadedFor) {
+        val link = resumeLink ?: return@LaunchedEffect
+        val profile = profiles.firstOrNull { it.id == link.profileId }
+        when {
+            profiles.isEmpty() -> Unit
+            profile == null -> onResumeLinkUsed()
+            homeLoadedFor == link.profileId -> {
+                openAndPlay(MediaCard(link.mediaType, link.tmdbId, ""))
+                onResumeLinkUsed()
+            }
+            profile.kids && profile.hasPin -> {
+                pendingProfile = profile
+                screen = TvScreen.ProfilePin(profile.id)
+            }
+            else -> loadHome(profile.id)
+        }
+    }
+
     fun loadLive() = scope.launch {
         if (!liveTvEnabled) {
             screen = TvScreen.Home
@@ -884,7 +1088,11 @@ internal fun StreammoreTvApp() {
             val homeRows = cachedTrending.ifEmpty { api.home(id).rows.filter { it.id == "trending" } }
             newHotRowsWithTrending(newHotRows, homeRows)
         }
-            .onSuccess { rows = it; screen = TvScreen.NewHot }
+            .onSuccess {
+                rows = it
+                screen = TvScreen.NewHot
+                saveReminders(id, mergeServerReminders(reminders, it.flatMap { row -> row.items }))
+            }
             .onFailure { error = it.message ?: "Could not load New & Hot" }
         loading = false
     }
@@ -911,6 +1119,7 @@ internal fun StreammoreTvApp() {
                 detail = detail?.takeIf { it.mediaType == card.mediaType && it.tmdbId == card.tmdbId }
                     ?.copy(progress = 0.0, resumePositionMs = null, resumeSeason = null, resumeEpisode = null, resumeNext = false)
                     ?: detail
+                continueCards = continueCards.filterNot { cardKey(it) == cardKey(card) }
                 contextCard = null
             }
             .onFailure { error = it.message ?: "Could not remove viewing progress" }
@@ -926,6 +1135,7 @@ internal fun StreammoreTvApp() {
                 detail = detail?.takeIf { it.mediaType == card.mediaType && it.tmdbId == card.tmdbId }
                     ?.copy(progress = 1.0, resumePositionMs = null)
                     ?: detail
+                continueCards = continueCards.filterNot { cardKey(it) == cardKey(card) }
                 contextCard = null
             }
             .onFailure { error = it.message ?: "Could not mark as watched" }
@@ -999,6 +1209,17 @@ internal fun StreammoreTvApp() {
         } else {
             baseCard
         }
+        val startsNext = card !== baseCard
+        continueCards = withContinueCard(
+            continueCards,
+            card.copy(
+                title = detail?.takeIf { it.tmdbId == current.tmdbId && it.mediaType == current.mediaType }?.title ?: card.title,
+                episodeTitle = if (startsNext) current.nextEpisode?.title else episodes.firstOrNull { it.number == current.episode }?.name,
+                positionSeconds = if (startsNext) 0.0 else position / 1000.0,
+                durationSeconds = if (startsNext) null else duration / 1000.0,
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
         val key = cardKey(card)
         val continueRow = rows.firstOrNull { it.id == "continue" }
         rows = if (continueRow == null) {
@@ -1018,6 +1239,7 @@ internal fun StreammoreTvApp() {
             TvScreen.MyList -> loadMyList()
             TvScreen.NewHot -> loadNewHot()
             TvScreen.Upcoming -> loadUpcoming()
+            TvScreen.Surprise -> surpriseMe()
 
             TvScreen.Live -> loadLive()
             TvScreen.Search, TvScreen.Profiles -> screen = target
@@ -1029,6 +1251,9 @@ internal fun StreammoreTvApp() {
         runCatching { api.me() }.onSuccess { response ->
             liveTvEnabled = accountHasLiveTvAccess(response)
             loadProfiles()
+        }.onFailure {
+            // Signed out: the TV's home screen must not keep showing what was watched here.
+            if ((it as? ApiException)?.status == 401) watchNext.clear()
         }
         runCatching { checkForAppUpdate() }
             .onSuccess { availableUpdate = it }
@@ -1123,6 +1348,12 @@ internal fun StreammoreTvApp() {
                             onCard = ::openDetail,
                             onLongCard = { contextCard = it },
                             onSearch = { query -> profileId?.let { id -> api.search(query, id) } ?: emptyList() },
+                            recentSearches = recentSearches,
+                            onSearchUsed = ::saveSearch,
+                            onClearRecent = {
+                                recentSearches = emptyList()
+                                profileId?.let { recentStore.set(it, emptyList()) }
+                            },
                         )
                     }
                     TvScreen.Updates -> AppShell(screen, ::navigate, profiles.firstOrNull { it.id == profileId }, showLiveTv = liveTvEnabled) {
@@ -1153,6 +1384,7 @@ internal fun StreammoreTvApp() {
                             onToggleFavourite = ::toggleLiveFavourite,
                         )
                     }
+                    TvScreen.Surprise -> Unit
                     TvScreen.Upcoming -> AppShell(screen, ::navigate, profiles.firstOrNull { it.id == profileId }, showLiveTv = liveTvEnabled) {
                         UpcomingScreen(upcoming, error, ::openCalendarEntry)
                     }
@@ -1174,57 +1406,7 @@ internal fun StreammoreTvApp() {
                             episodes,
                             error,
                             { screen = detailReturn ?: TvScreen.Home; detailReturn = null },
-                            {
-                                if (active.mediaType == "tv") {
-                                    val resumeSeason = active.resumeSeason ?: 1
-                                    val resumeEpisode = active.resumeEpisode ?: 1
-                                    val completedTarget = if (active.progress >= 0.95 && !active.resumeNext) {
-                                        nextEpisodeAfter(episodes, resumeSeason, resumeEpisode, active.seasons)
-                                    } else {
-                                        null
-                                    }
-                                    if (completedTarget != null) {
-                                        scope.launch {
-                                            val targetEpisodes = profileId?.let { id ->
-                                                runCatching { api.season(active.tmdbId, completedTarget.season, id) }.getOrDefault(emptyList())
-                                            } ?: emptyList()
-                                            if (targetEpisodes.isNotEmpty()) episodes = targetEpisodes
-                                            val targetEpisode = targetEpisodes.firstOrNull { it.number == completedTarget.episode }
-                                            play(
-                                                "tv",
-                                                active.tmdbId,
-                                                active.title,
-                                                completedTarget.season,
-                                                completedTarget.episode,
-                                                nextEpisodeAfter(targetEpisodes, completedTarget.season, completedTarget.episode, active.seasons),
-                                                targetEpisode?.positionMs,
-                                                active.introEndSeconds,
-                                                active.recapEndSeconds,
-                                                poster = active.poster,
-                                                backdrop = active.backdrop,
-                                                year = active.year,
-                                            )
-                                        }
-                                    } else {
-                                        play(
-                                            "tv",
-                                            active.tmdbId,
-                                            active.title,
-                                            resumeSeason,
-                                            resumeEpisode,
-                                            nextEpisodeAfter(episodes, resumeSeason, resumeEpisode, active.seasons),
-                                            active.resumePositionMs,
-                                            active.introEndSeconds,
-                                            active.recapEndSeconds,
-                                            poster = active.poster,
-                                            backdrop = active.backdrop,
-                                            year = active.year,
-                                        )
-                                    }
-                                } else {
-                                    play("movie", active.tmdbId, active.title, initialPositionMs = active.resumePositionMs, introEndSeconds = active.introEndSeconds, recapEndSeconds = active.recapEndSeconds, poster = active.poster, backdrop = active.backdrop, year = active.year)
-                                }
-                            },
+                            { playFromDetail(active) },
                             { season -> profileId?.let { id -> scope.launch { runCatching { api.season(active.tmdbId, season, id) }.onSuccess { episodes = it }.onFailure { error = it.message ?: "Could not load episodes" } } } },
                             { season, episode ->
                                 play(
@@ -1257,6 +1439,8 @@ internal fun StreammoreTvApp() {
                                                                     .onFailure { error = it.message ?: "Couldn't start the recache. Try again." }
                                                             }
                                                         },
+                            reminded = reminders.any { it.key == "${active.mediaType}:${active.tmdbId}" },
+                            onRemind = { toggleReminder(active) },
                                                     )
                     }
                     is TvScreen.Player -> PlayerScreen(
@@ -1339,6 +1523,7 @@ internal fun StreammoreTvApp() {
                             }
                         },
                         onBack = {
+                            unattendedEpisodes = 0
                             screen = playerReturn ?: TvScreen.Home
                             playerReturn = null
                             nextEpisodeError = null
@@ -1355,6 +1540,8 @@ internal fun StreammoreTvApp() {
                         preferredSubtitleLanguage = profileId?.let { playbackPrefs.get(it).subtitleLanguage },
                         onAudioLanguageChosen = { language -> profileId?.let { playbackPrefs.setAudioLanguage(it, language) } },
                         onSubtitleChosen = { language -> profileId?.let { playbackPrefs.setSubtitleLanguage(it, language) } },
+                        unattendedEpisodes = unattendedEpisodes,
+                        onUnattendedEpisodes = { unattendedEpisodes = it },
                     )
                 }
                 }
@@ -1386,6 +1573,22 @@ internal fun StreammoreTvApp() {
                         error = updateError,
                         onLater = { updateDismissed = true },
                         onUpdate = ::startUpdate,
+                    )
+                }
+                val released = releasedReminders.firstOrNull()
+                if (released != null && screen is TvScreen.Home && contextCard == null && resumeLink == null &&
+                    (availableUpdate == null || updateDismissed)
+                ) {
+                    TvQuestionDialog(
+                        title = "Out now",
+                        message = "${released.title} was released${formatReleaseDate(released.releaseDate)?.let { " on $it" }.orEmpty()}. You asked to be reminded.",
+                        confirm = "View",
+                        dismiss = "Close",
+                        onConfirm = {
+                            finishReminder(released)
+                            openDetail(MediaCard(released.mediaType, released.tmdbId, released.title))
+                        },
+                        onDismiss = { finishReminder(released) },
                     )
                 }
                 if (contextCard != null && (availableUpdate == null || updateDismissed)) {
@@ -1428,6 +1631,7 @@ internal fun AppShell(
         SideNavDestination("movies", "Movies", R.drawable.ic_nav_movies, TvScreen.Browse("movie"), screen is TvScreen.Browse && screen.mediaType == "movie"),
         SideNavDestination("live-tv", "Live TV", R.drawable.ic_nav_live_tv, TvScreen.Live, screen is TvScreen.Live),
         SideNavDestination("my-list", "My List", R.drawable.ic_nav_my_list, TvScreen.MyList, screen is TvScreen.MyList),
+        SideNavDestination("surprise", "Surprise me", R.drawable.ic_shuffle, TvScreen.Surprise, false),
     )
     val destinations = allDestinations.filter { showLiveTv || it.key != "live-tv" }
     val navFocusRequesters = remember { allDestinations.associate { it.key to FocusRequester() } }
@@ -2800,6 +3004,13 @@ internal fun GridScreen(
 internal fun SearchScreen(
     onCard: (MediaCard) -> Unit,
     onLongCard: (MediaCard) -> Unit = {},
+    recentSearches: List<String> = emptyList(),
+    /** A search that led somewhere, not every half-typed word. */
+    onSearchUsed: (String) -> Unit = {},
+    onClearRecent: () -> Unit = {},
+    voiceSearch: @Composable (onText: (String) -> Unit, onError: (String) -> Unit) -> VoiceSearch? = { onText, onError ->
+        rememberVoiceSearch(onText, onError)
+    },
     onSearch: suspend (String) -> List<MediaCard>,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -2843,18 +3054,59 @@ internal fun SearchScreen(
         it.mediaType.equals("tv", ignoreCase = true) || it.mediaType.equals("series", ignoreCase = true)
     }
     val searchingNow = searching || debouncing
+    var voiceError by remember { mutableStateOf<String?>(null) }
+    val voice = voiceSearch(
+        { spoken -> voiceError = null; query = spoken; onSearchUsed(spoken) },
+        { voiceError = it },
+    )
+    val openResult: (MediaCard) -> Unit = { card -> onSearchUsed(query); onCard(card) }
 
     Column(Modifier.fillMaxSize()) {
-        OutlinedTextField(
-            query,
-            { query = it },
-            label = { Text("Search titles") },
-            singleLine = true,
-            modifier = Modifier.padding(start = Gutter, top = 12.dp)
-                .width(420.dp)
-                .focusRequester(searchFocus)
-                .testTag("search-input"),
-        )
+        Row(
+            Modifier.padding(start = Gutter, top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            OutlinedTextField(
+                query,
+                { query = it; voiceError = null },
+                label = { Text("Search titles") },
+                singleLine = true,
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSearch = {
+                    onSearchUsed(query)
+                    defaultKeyboardAction(androidx.compose.ui.text.input.ImeAction.Done)
+                }),
+                modifier = Modifier
+                    .width(420.dp)
+                    .focusRequester(searchFocus)
+                    .testTag("search-input"),
+            )
+            if (voice != null) {
+                TvButton(onClick = { voiceError = null; voice.start() }, selected = voice.listening) {
+                    IconText(R.drawable.ic_mic, if (voice.listening) "Listening…" else "Speak", color = TextPrimary, fontSize = Fs.BodyLarge)
+                }
+            }
+            voiceError?.let { Text(it, color = ErrorText, fontSize = Fs.Body) }
+        }
+        if (query.isBlank() && recentSearches.isNotEmpty()) {
+            Column(
+                Modifier.padding(start = Gutter, top = 20.dp).width(420.dp).verticalScroll(rememberScrollState()).testTag("recent-searches"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Recent searches", color = TextPrimary, fontSize = Fs.Subtitle, fontWeight = FontWeight.Bold)
+                recentSearches.forEach { term ->
+                    TvButton(onClick = { query = term; onSearchUsed(term) }, modifier = Modifier.fillMaxWidth()) {
+                        IconText(R.drawable.ic_history, term, color = TextPrimary, fontSize = Fs.Body)
+                    }
+                }
+                TvButton(onClick = {
+                    // The list is about to go, and focus with it.
+                    runCatching { searchFocus.requestFocus() }
+                    onClearRecent()
+                }) { Text("Clear recent searches", color = Muted, fontSize = Fs.Body) }
+            }
+        }
         if (query.isNotBlank()) {
             if (searchError != null) {
                 Text(searchError!!, color = Muted, modifier = Modifier.padding(horizontal = Gutter, vertical = 8.dp))
@@ -2865,10 +3117,10 @@ internal fun SearchScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item(key = "search-movies") {
-                    SearchResultsRow("Movies", movies, searchingNow, onCard, onLongCard)
+                    SearchResultsRow("Movies", movies, searchingNow, openResult, onLongCard)
                 }
                 item(key = "search-shows") {
-                    SearchResultsRow("TV Shows", shows, searchingNow, onCard, onLongCard)
+                    SearchResultsRow("TV Shows", shows, searchingNow, openResult, onLongCard)
                 }
             }
         }
@@ -3197,6 +3449,8 @@ internal fun DetailScreen(
         onCollectionPart: (MediaCard) -> Unit = {},
         recacheStatus: (season: Int, episode: Int) -> RecacheStatus? = { _, _ -> null },
         onRecache: (season: Int, episode: Int) -> Unit = { _, _ -> },
+        reminded: Boolean = false,
+        onRemind: () -> Unit = {},
     ) {
     // The episode the viewer held OK on, waiting for them to confirm the recache.
     var recacheAsk by remember(detail.tmdbId) { mutableStateOf<Pair<Int, Episode>?>(null) }
@@ -3287,6 +3541,11 @@ internal fun DetailScreen(
                         }
                         TvButton(onList) {
                             IconText(if (detail.inMyList) R.drawable.ic_check else R.drawable.ic_add, "My List", color = TextPrimary, fontSize = Fs.BodyLarge)
+                        }
+                        if (isNotYetReleased(detail.releaseDate)) {
+                            TvButton(onRemind, selected = reminded) {
+                                IconText(if (reminded) R.drawable.ic_check else R.drawable.ic_bell, if (reminded) "Reminder set" else "Remind me", color = TextPrimary, fontSize = Fs.BodyLarge)
+                            }
                         }
                         TvButton(onTrailer) {
                             IconText(R.drawable.ic_play, "Trailer", color = TextPrimary, fontSize = Fs.BodyLarge)
@@ -3866,6 +4125,17 @@ internal fun LoadingScreen(error: String?) {
     }
 }
 
+/** White text with a black outline and nothing behind it, so subtitles never cover the picture. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal val PlainSubtitleStyle = androidx.media3.ui.CaptionStyleCompat(
+    android.graphics.Color.WHITE,
+    android.graphics.Color.TRANSPARENT,
+    android.graphics.Color.TRANSPARENT,
+    androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+    android.graphics.Color.BLACK,
+    null,
+)
+
 // Media3's DefaultHttpDataSource/DefaultMediaSourceFactory are marked @UnstableApi.
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
@@ -3904,11 +4174,17 @@ internal fun PlayerScreen(
     preferredSubtitleLanguage: String? = null,
     onAudioLanguageChosen: (String) -> Unit = {},
     onSubtitleChosen: (String?) -> Unit = {},
+    /** Episodes that started by themselves since a button was last pressed, across episodes. */
+    unattendedEpisodes: Int = 0,
+    onUnattendedEpisodes: (Int) -> Unit = {},
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
-    DisposableEffect(Unit) {
-        activity?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    // The next episode, held back until the viewer says they are still there.
+    var stillWatchingFor by remember(source) { mutableStateOf<NextEpisodeInfo?>(null) }
+    // While that question is up the TV may go to sleep as usual.
+    DisposableEffect(stillWatchingFor != null) {
+        if (stillWatchingFor == null) activity?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose {
             activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
@@ -4145,9 +4421,8 @@ internal fun PlayerScreen(
     // carrying the episode that just finished is usually also a candidate for the
     // next one, so resolving while it is still held fails with
     // all-accounts-at-capacity and the next episode never starts.
-    fun handOffToNext(next: NextEpisodeInfo) {
-        if (nextStarted) return
-        nextStarted = true
+    fun handOffToNext(next: NextEpisodeInfo, automatic: Boolean = false) {
+        if (nextStarted || stillWatchingFor != null) return
         nextPromptVisible = false
         val duration = player.duration.takeIf { it > 0L } ?: playbackDuration
         val position = player.currentPosition.coerceAtLeast(0L)
@@ -4156,6 +4431,13 @@ internal fun PlayerScreen(
             onProgress(position, duration)
         }
         runCatching { player.stop() }
+        if (automatic && shouldAskStillWatching(unattendedEpisodes)) {
+            chromeVisible = false
+            stillWatchingFor = next
+            return
+        }
+        nextStarted = true
+        if (automatic) onUnattendedEpisodes(unattendedEpisodes + 1)
         onPlayNext(next)
     }
 
@@ -4175,7 +4457,7 @@ internal fun PlayerScreen(
             nextPromptVisible = true
             return@LaunchedEffect
         }
-        handOffToNext(next)
+        handOffToNext(next, automatic = true)
     }
 
     // A movie, or a series with nothing left after this episode, has no next episode
@@ -4247,8 +4529,36 @@ internal fun PlayerScreen(
         interactionTick++
     }
 
-    fun seekBy(deltaMs: Long) {
-        seekToPosition(player.currentPosition + deltaMs)
+    // Where a held left or right key has got to. The player seeks there on release.
+    val scrubber = remember(source) { SeekScrubber() }
+    var scrubMs by remember(source) { mutableStateOf<Long?>(null) }
+    var openOnSeekBar by remember(source) { mutableStateOf(false) }
+    val shownPosition = scrubMs ?: playbackPosition
+
+    fun scrub(direction: Int, event: androidx.compose.ui.input.key.KeyEvent) {
+        val duration = player.duration.takeIf { it > 0L } ?: playbackDuration
+        val key = event.nativeKeyEvent
+        scrubMs = scrubber.press(direction, key.eventTime, key.downTime, player.currentPosition, duration)
+        if (scrubMs != null) playbackDuration = duration
+        if (!chromeVisible) {
+            // Focus lands on the seek bar, so the next press carries on seeking.
+            openOnSeekBar = scrubMs != null
+            chromeVisible = true
+        }
+        interactionTick++
+    }
+
+    fun finishScrub() {
+        scrubber.release()?.let { seekToPosition(it) }
+        scrubMs = null
+    }
+
+    // The release can go missing, for example when a dialog takes over the remote.
+    LaunchedEffect(scrubMs, interactionTick) {
+        if (scrubMs != null) {
+            delay(700)
+            finishScrub()
+        }
     }
 
     LaunchedEffect(player, nextEpisode, nextPromptDismissed) {
@@ -4261,7 +4571,7 @@ internal fun PlayerScreen(
                 countdownSeconds = ((remaining + 999) / 1_000).toInt()
                 nextPromptVisible = true
                 if (remaining <= 0 && autoNextEnabled && !nextStarted) {
-                    handOffToNext(nextEpisode)
+                    handOffToNext(nextEpisode, automatic = true)
                     break
                 }
             }
@@ -4277,7 +4587,9 @@ internal fun PlayerScreen(
     LaunchedEffect(chromeVisible) {
         if (chromeVisible) {
             delay(80)
-            playFocus.requestFocus()
+            val onSeekBar = openOnSeekBar && runCatching { seekFocus.requestFocus() }.isSuccess
+            openOnSeekBar = false
+            if (!onSeekBar) playFocus.requestFocus()
         }
     }
 
@@ -4474,7 +4786,16 @@ internal fun PlayerScreen(
             .focusable()
             .background(Color.Black)
             .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown && nextPromptVisible && nextEpisode != null && !nextPromptDismissed && event.key in setOf(Key.DirectionCenter, Key.Enter)) {
+                val seekDirection = when (event.key) {
+                    Key.DirectionLeft -> -1
+                    Key.DirectionRight -> 1
+                    else -> 0
+                }
+                if (event.type == KeyEventType.KeyDown && unattendedEpisodes > 0) onUnattendedEpisodes(0)
+                if (seekDirection != 0 && scrubMs != null) {
+                    if (event.type == KeyEventType.KeyDown) scrub(seekDirection, event) else finishScrub()
+                    true
+                } else if (event.type == KeyEventType.KeyDown && nextPromptVisible && nextEpisode != null && !nextPromptDismissed && event.key in setOf(Key.DirectionCenter, Key.Enter)) {
                     if (nextActionFocused == "close") {
                         nextPromptDismissed = true
                         nextPromptVisible = false
@@ -4491,15 +4812,8 @@ internal fun PlayerScreen(
                         Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> true
                         else -> false
                     }
-                } else if (event.type == KeyEventType.KeyDown && !chromeVisible && event.key == Key.DirectionLeft) {
-                    player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L))
-                    chromeVisible = true
-                    interactionTick++
-                    true
-                } else if (event.type == KeyEventType.KeyDown && !chromeVisible && event.key == Key.DirectionRight) {
-                    player.seekTo((player.currentPosition + 10_000L).coerceAtMost(player.duration.coerceAtLeast(0L)))
-                    chromeVisible = true
-                    interactionTick++
+                } else if (event.type == KeyEventType.KeyDown && !chromeVisible && seekDirection != 0) {
+                    scrub(seekDirection, event)
                     true
                 } else if (event.type == KeyEventType.KeyDown && event.key in setOf(
                         Key.DirectionUp,
@@ -4526,6 +4840,7 @@ internal fun PlayerScreen(
                 setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                 useController = false
                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                subtitleView?.setStyle(PlainSubtitleStyle)
             } },
             update = { view ->
                 if (view.player !== player) view.player = player
@@ -4616,12 +4931,12 @@ internal fun PlayerScreen(
                 if (playbackDuration > 0L) {
                     // Directly above the seek bar: what time this is over from where
                     // the viewer is now, so they can decide whether to finish it.
-                    playbackFinishCaption(clockMs, playbackPosition, playbackDuration)?.let { caption ->
+                    playbackFinishCaption(clockMs, shownPosition, playbackDuration)?.let { caption ->
                         Text(caption, color = TextPrimary, fontSize = Fs.Body, maxLines = 1)
                         Spacer(Modifier.height(2.dp))
                     }
                     Slider(
-                        value = (playbackPosition.toFloat() / playbackDuration.toFloat()).coerceIn(0f, 1f),
+                        value = (shownPosition.toFloat() / playbackDuration.toFloat()).coerceIn(0f, 1f),
                         onValueChange = { fraction ->
                             seekToPosition((fraction * playbackDuration).toLong())
                         },
@@ -4638,8 +4953,9 @@ internal fun PlayerScreen(
                             .onPreviewKeyEvent { event ->
                                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                                 when (event.key) {
-                                    Key.DirectionLeft -> { seekBy(-10_000L); true }
-                                    Key.DirectionRight -> { seekBy(10_000L); true }
+                                    Key.DirectionLeft -> { scrub(-1, event); true }
+                                    Key.DirectionRight -> { scrub(1, event); true }
+                                    Key.DirectionCenter, Key.Enter -> { player.playWhenReady = !player.isPlaying; true }
                                     else -> false
                                 }
                             }
@@ -4672,7 +4988,7 @@ internal fun PlayerScreen(
                         NextEpisodeButton(onClick = { requestNextEpisode() }, modifier = keepControlsVisible(label = "Next episode"))
                     }
                     Text(
-                        "${formatPlayerTime(playbackPosition)} / ${formatPlayerTime(playbackDuration)}",
+                        "${formatPlayerTime(shownPosition)} / ${formatPlayerTime(playbackDuration)}",
                         color = TextPrimary,
                         fontSize = Fs.Body,
                     )
@@ -4923,6 +5239,17 @@ internal fun PlayerScreen(
             )
         }
         playerError?.let { ErrorBanner(it, Modifier.align(Alignment.BottomCenter)) }
+        stillWatchingFor?.let { next ->
+            StillWatchingDialog(
+                next,
+                onContinue = {
+                    stillWatchingFor = null
+                    onUnattendedEpisodes(0)
+                    handOffToNext(next)
+                },
+                onStop = onBack,
+            )
+        }
     }
 }
 

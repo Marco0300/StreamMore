@@ -347,6 +347,20 @@ class StreammoreApi(
         if (body.isNull("rating")) null else body.stringOrNull("rating")
     }
 
+    /** One title this profile can start now, picked by the server from what it has started, listed or might like. */
+    suspend fun random(profileId: String): MediaCard = withContext(Dispatchers.IO) {
+        get("/api/random?profileId=${enc(profileId)}").getJSONObject("item").toMediaCard()
+    }
+
+    /**
+     * Sets or clears a release reminder. The server can only flip it, so when the answer is
+     * not what was asked for (it was already changed on another device) it is flipped back.
+     */
+    suspend fun setReminder(profileId: String, mediaType: String, tmdbId: Int, wanted: Boolean) {
+        val body = JSONObject().put("profileId", profileId).put("mediaType", mediaType).put("tmdbId", tmdbId)
+        if (post("/api/reminders", body).optBoolean("reminded") != wanted) post("/api/reminders", body)
+    }
+
     /** Add a profile to the signed-in account; the server answers with the new profile. */
     suspend fun createProfile(name: String, avatar: String, kids: Boolean): Profile = withContext(Dispatchers.IO) {
         post("/api/profiles", JSONObject().apply {

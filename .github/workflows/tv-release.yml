@@ -134,8 +134,13 @@ jobs:
           body: |
             ## Streammore TV v${{ env.TAG_VERSION }} — Release Notes
 
-            - Add profiles on the TV: "Who's watching?" now has an "Add profile" tile, with a name, an avatar and a Kids switch.
-            - The profile picker wraps to two rows, so accounts with more than five profiles fit on screen.
+            - Faster seeking: hold left or right to move in bigger steps. The video jumps when you let go.
+            - Subtitles no longer have a black background.
+            - "Are you still watching?" appears after three episodes in a row with no button pressed.
+            - Continue Watching appears on the Android TV home screen, on TVs that support it.
+            - Search by voice, and pick from your recent searches.
+            - Surprise me: a new menu entry that picks something to watch.
+            - Remind me: get an "Out now" message on Home when an unreleased title comes out.
 
             SHA-256: `${{ env.SHA256 }}`
 

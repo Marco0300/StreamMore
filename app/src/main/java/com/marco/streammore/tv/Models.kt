@@ -52,6 +52,10 @@ data class MediaCard(
     val positionSeconds: Double? = null,
     /** Total runtime in seconds, as the backend stores it. */
     val durationSeconds: Double? = null,
+    /** When this was last watched, sent for Continue Watching rows. */
+    val updatedAtMs: Long? = null,
+    /** Whether the profile asked to be told when it is out. Only sent for New & Hot. */
+    val reminded: Boolean? = null,
 )
 
 data class HomeRow(
@@ -395,6 +399,8 @@ fun JSONObject.toMediaCard(): MediaCard = MediaCard(
     episodeTitle = stringOrNull("episodeTitle"),
     positionSeconds = if (has("position") && !isNull("position")) optDouble("position") else null,
     durationSeconds = if (has("duration") && !isNull("duration")) optDouble("duration") else null,
+    updatedAtMs = optLong("updatedAt").takeIf { it > 0L },
+    reminded = if (has("reminded") && !isNull("reminded")) optBoolean("reminded") else null,
 )
 
 fun JSONObject.toBrowsePage(): BrowsePage {
